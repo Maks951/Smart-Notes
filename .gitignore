@@ -1,0 +1,80 @@
+# ===== Виртуальные окружения =====
+venv/
+.venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+.python-version
+
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+pip-log.txt
+pip-delete-this-directory.txt
+
+# ===== Тесты и покрытие =====
+htmlcov/
+.tox/
+.nox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+.hypothesis/
+.pytest_cache/
+
+# ===== Jupyter =====
+.ipynb_checkpoints
+
+# ===== Переменные окружения =====
+.env
+.env.local
+.env.*.local
+
+# ===== Секреты и сертификаты =====
+certs/*.cer
+certs/*.crt
+certs/*.pem
+*.key
+
+# ===== IDE =====
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+
+# ===== Логи =====
+logs/
+*.log
+
+# ===== Базы данных =====
+*.sqlite
+*.sqlite3
+
+# ===== Конспекты (пользовательские данные) =====
+conspects/
+*.md
+!README.md
+!docs/*.md
