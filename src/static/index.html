@@ -1,0 +1,1362 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Smart-Notes</title>
+
+<style>
+:root {
+  --bg: #101116;
+  --sidebar: #171820;
+  --panel: #1b1d27;
+  --panel2: #222430;
+  --border: #303241;
+  --text: #f0f0f6;
+  --muted: #9294a7;
+  --accent: #9681ff;
+  --accent-bg: #302b4a;
+  --green: #75d8ad;
+  --red: #ff858d;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  height: 100vh;
+  min-width: 760px;
+  overflow: hidden;
+  display: flex;
+  background: var(--bg);
+  color: var(--text);
+  font: 13px "Segoe UI", Arial, sans-serif;
+}
+
+button, input, textarea { font: inherit; }
+button { cursor: pointer; color: inherit; }
+button:disabled { opacity: .4; cursor: not-allowed; }
+
+.sidebar {
+  width: 32%;
+  min-width: 245px;
+  max-width: 360px;
+  display: flex;
+  flex-direction: column;
+  background: var(--sidebar);
+  border-right: 1px solid var(--border);
+  padding: 22px 16px 14px;
+  flex-shrink: 0;
+  transition: opacity .2s;
+}
+
+.sidebar.locked {
+  opacity: .45;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 2px 5px 23px;
+  border-bottom: 1px solid var(--border);
+}
+
+.brand-icon {
+  display: grid;
+  place-items: center;
+  width: 37px;
+  height: 37px;
+  border-radius: 11px;
+  background: linear-gradient(135deg, #ad9cff, #6652d6);
+  font-size: 20px;
+  font-weight: 700;
+}
+
+.brand-name { font-size: 16px; font-weight: 700; }
+.brand-caption { margin-top: 4px; color: var(--muted); font-size: 11px; }
+
+.section-label {
+  color: var(--muted);
+  font-size: 10px;
+  letter-spacing: 1.5px;
+  font-weight: 700;
+  margin: 23px 5px 10px;
+}
+
+.folder-box {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 13px;
+}
+
+.folder-title { font-weight: 600; margin-bottom: 7px; }
+.folder-path {
+  color: var(--muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+  margin-bottom: 12px;
+}
+
+.btn {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--panel2);
+  transition: background .15s, border-color .15s;
+}
+
+.btn:hover:not(:disabled) {
+  background: #303244;
+  border-color: #55536f;
+}
+
+.btn-primary {
+  background: #7966e5;
+  border-color: #9180fa;
+  color: white;
+}
+
+.btn-primary:hover:not(:disabled) { background: #8c79f4; }
+
+.btn-danger {
+  background: #48262e;
+  border-color: #78404b;
+  color: #ffb1b6;
+}
+
+.btn-small { padding: 7px 10px; font-size: 11px; }
+
+.folder-actions { display: flex; gap: 7px; }
+.folder-actions button { flex: 1; }
+
+.library-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.count {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.library {
+  flex: 1;
+  overflow-y: auto;
+  min-height: 0;
+  padding-right: 3px;
+}
+
+.topic {
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 1px;
+  margin: 17px 4px 8px;
+}
+
+.note-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 9px;
+  margin-bottom: 4px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  cursor: pointer;
+}
+
+.note-item:hover { background: var(--panel); }
+
+.note-item.selected {
+  background: var(--accent-bg);
+  border-color: #4a426b;
+}
+
+.note-icon {
+  width: 34px;
+  height: 38px;
+  display: grid;
+  place-items: center;
+  background: #292b39;
+  border-radius: 7px;
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.note-name {
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.note-meta { margin-top: 5px; font-size: 10px; color: var(--muted); }
+
+.empty-library {
+  text-align: center;
+  padding: 25px 12px;
+  color: var(--muted);
+  line-height: 1.7;
+}
+
+.sidebar-footer {
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+  color: var(--muted);
+  font-size: 10px;
+  display: flex;
+  justify-content: space-between;
+}
+
+.workspace {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.topbar {
+  height: 60px;
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 0 25px;
+}
+
+.breadcrumb { color: var(--muted); }
+.breadcrumb strong { color: var(--text); font-weight: 600; }
+
+.status {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--green);
+}
+
+.screen {
+  display: none;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.screen.active { display: flex; flex-direction: column; }
+
+.home {
+  padding: 34px;
+}
+
+.eyebrow {
+  color: var(--accent);
+  letter-spacing: 2px;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+h1 {
+  font-size: clamp(23px, 3vw, 34px);
+  letter-spacing: -1px;
+  margin: 12px 0;
+}
+
+h2 { font-size: 15px; margin: 0; }
+p { line-height: 1.7; }
+
+.muted { color: var(--muted); }
+.home-intro { max-width: 620px; color: var(--muted); }
+
+.instruction-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 13px;
+  margin-top: 25px;
+}
+
+.instruction {
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 18px;
+  background: var(--panel);
+}
+
+.instruction-icon {
+  font-size: 20px;
+  margin-bottom: 13px;
+}
+
+.instruction h3 { font-size: 12px; margin: 0 0 7px; }
+.instruction p { color: var(--muted); font-size: 11px; margin: 0; }
+
+.permission-box {
+  margin-top: 20px;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 15px;
+  border: 1px solid #46405f;
+  background: #211f30;
+  border-radius: 10px;
+}
+
+.permission-box p { margin: 5px 0 0; color: var(--muted); font-size: 11px; }
+
+.home-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 22px;
+}
+
+.record-screen { padding: 20px; gap: 14px; }
+
+.record-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.record-title { font-size: 16px; font-weight: 700; }
+
+.record-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--red);
+  font-size: 11px;
+}
+
+.record-dot {
+  width: 7px;
+  height: 7px;
+  background: var(--red);
+  border-radius: 50%;
+  animation: pulse 1.5s infinite;
+}
+
+@keyframes pulse { 50% { opacity: .3; } }
+
+.record-grid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, .9fr);
+  gap: 14px;
+}
+
+.pane {
+  min-width: 0;
+  min-height: 0;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.pane-heading {
+  padding: 15px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.pane-heading h2 { font-size: 12px; }
+
+.pane-body {
+  overflow-y: auto;
+  min-height: 0;
+  padding: 16px;
+  flex: 1;
+}
+
+.live-note {
+  line-height: 1.8;
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+
+.live-note h3 { font-size: 14px; }
+
+.slide-ref {
+  display: inline-block;
+  color: #c1b4ff;
+  background: #302a49;
+  border-radius: 5px;
+  padding: 3px 7px;
+  font-size: 10px;
+}
+
+.right-stack {
+  display: grid;
+  grid-template-rows: minmax(0, 1.05fr) minmax(0, .95fr);
+  gap: 14px;
+  min-height: 0;
+}
+
+.slide-strip {
+  display: flex;
+  gap: 10px;
+  overflow-x: auto;
+  padding: 13px;
+  min-height: 0;
+}
+
+.slide-card {
+  min-width: 145px;
+  width: 145px;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+  background: #20212c;
+}
+
+.slide-preview {
+  height: 72px;
+  background: linear-gradient(135deg, #34304d, #232530);
+  border-radius: 5px;
+  display: grid;
+  place-items: center;
+  color: #bcb0ff;
+  font-size: 18px;
+  margin-bottom: 10px;
+}
+
+.slide-card strong { font-size: 11px; }
+.slide-card p { font-size: 10px; color: var(--muted); margin-bottom: 0; }
+
+.question-box {
+  margin: 14px;
+  padding: 14px;
+  background: #272338;
+  border: 1px solid #4c416a;
+  border-radius: 9px;
+}
+
+.question-box h3 { font-size: 12px; margin: 0 0 8px; }
+.question-box p { color: #c9c4dc; font-size: 11px; }
+
+.question-placeholder {
+  display: grid;
+  place-items: center;
+  text-align: center;
+  flex: 1;
+  padding: 20px;
+  color: var(--muted);
+  line-height: 1.8;
+}
+
+.record-controls {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border-top: 1px solid var(--border);
+  padding-top: 13px;
+}
+
+.control-left, .control-right { display: flex; gap: 8px; }
+
+.view-screen { padding: 27px; }
+
+.view-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 24px;
+}
+
+.view-toolbar-left, .view-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mode-select {
+  background: var(--panel2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 8px;
+}
+
+.document {
+  max-width: 760px;
+  width: 100%;
+  margin: 0 auto;
+  padding-bottom: 30px;
+}
+
+.document h1 { font-size: 28px; }
+.document h2 { margin-top: 28px; font-size: 17px; }
+.document p, .document li { color: #c4c5d1; line-height: 1.9; }
+.document .slide-ref { margin: 6px 0; }
+
+.doc-callout {
+  background: var(--panel);
+  border-left: 3px solid var(--accent);
+  padding: 13px 16px;
+  margin: 18px 0;
+  border-radius: 0 8px 8px 0;
+}
+
+.empty-state {
+  margin: auto;
+  max-width: 350px;
+  padding: 30px;
+  text-align: center;
+}
+
+.empty-state .big-icon { font-size: 40px; margin-bottom: 15px; }
+.empty-state p { color: var(--muted); line-height: 1.8; }
+
+.overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: #07080dcc;
+  backdrop-filter: blur(5px);
+}
+
+.overlay.open { display: flex; }
+
+.modal {
+  width: 100%;
+  max-width: 420px;
+  padding: 25px;
+  background: #1b1d27;
+  border: 1px solid #3a3c4c;
+  border-radius: 15px;
+  box-shadow: 0 25px 100px #0008;
+}
+
+.modal h2 { font-size: 18px; margin-bottom: 10px; }
+.modal p { color: var(--muted); font-size: 12px; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 22px; }
+
+#toast {
+  position: fixed;
+  z-index: 20;
+  bottom: 22px;
+  right: 22px;
+  background: #292b39;
+  border: 1px solid #484b60;
+  border-radius: 9px;
+  padding: 13px 18px;
+  display: none;
+  max-width: 360px;
+  box-shadow: 0 10px 30px #0005;
+}
+
+#toast.show { display: block; }
+
+@media (max-width: 1050px) {
+  .sidebar { width: 250px; }
+  .home { padding: 23px; }
+  .record-screen { padding: 12px; }
+  .record-grid { grid-template-columns: minmax(0, 1fr) minmax(0, .85fr); }
+  .card-hide-small { display: none; }
+}
+
+@media (max-height: 650px) {
+  .instruction-grid { margin-top: 12px; }
+  .home { padding-top: 18px; }
+  .welcome-spacer { display: none; }
+}
+</style>
+</head>
+
+<body>
+
+<aside class="sidebar" id="sidebar">
+  <div class="brand">
+    <div class="brand-icon">L</div>
+    <div>
+      <div class="brand-name">Smart-Notes</div>
+      <div class="brand-caption">Умное конспектирование</div>
+    </div>
+  </div>
+
+  <div class="section-label">ХРАНИЛИЩЕ</div>
+
+  <div class="folder-box">
+    <div class="folder-title">Папка конспектов</div>
+    <div class="folder-path" id="folder-path">Папка не выбрана</div>
+    <div class="folder-actions">
+      <button class="btn btn-small btn-primary" id="choose-folder">Выбрать папку</button>
+      <button class="btn btn-small" id="change-folder" hidden>Изменить</button>
+    </div>
+  </div>
+
+  <div class="library-header">
+    <div class="section-label">МОИ КОНСПЕКТЫ</div>
+    <span class="count" id="note-count">0</span>
+  </div>
+
+  <div class="library" id="library">
+    <div class="empty-library">
+      <div style="font-size:28px;margin-bottom:8px">▤</div>
+      Здесь пока нет конспектов.<br>
+      Сохрани первую лекцию,<br>и она появится здесь.
+    </div>
+  </div>
+
+  <div class="sidebar-footer">
+    <span>Smart-Notes</span>
+    <span>Прототип v0.1</span>
+  </div>
+</aside>
+
+<main class="workspace">
+  <header class="topbar">
+    <div class="breadcrumb" id="breadcrumb">
+      Smart-Notes <span> / </span> <strong>Главная</strong>
+    </div>
+    <div class="status">
+      <span class="status-dot" id="status-dot"></span>
+      <span id="status-text">Готово к работе</span>
+    </div>
+  </header>
+
+  <!-- ГЛАВНЫЙ ЭКРАН -->
+  <section class="screen active home" id="home-screen">
+    <div class="eyebrow">ТВОЯ УЧЁБА · БЕЗ ЛИШНЕГО</div>
+    <h1>Превращай лекции<br>в понятные конспекты.</h1>
+    <p class="home-intro">
+      Приложение поможет организовать материал лекции,
+      выделить основные мысли, описать слайды и собрать
+      вопросы с ответами в одном документе.
+    </p>
+
+    <div class="instruction-grid">
+      <article class="instruction">
+        <div class="instruction-icon">🎙</div>
+        <h3>01. Запись лекции</h3>
+        <p>Подготовь источник системного звука и начни конспектирование.</p>
+      </article>
+      <article class="instruction">
+        <div class="instruction-icon">✎</div>
+        <h3>02. Конспект</h3>
+        <p>Основные мысли располагаются последовательно и связываются со слайдами.</p>
+      </article>
+      <article class="instruction">
+        <div class="instruction-icon">▧</div>
+        <h3>03. Слайды</h3>
+        <p>Просматривай описания слайдов в отдельной панели.</p>
+      </article>
+      <article class="instruction">
+        <div class="instruction-icon">◎</div>
+        <h3>04. Вопросы и ответы</h3>
+        <p>Отмечай важные вопросы и связанные с ними ответы.</p>
+      </article>
+    </div>
+
+    <div class="permission-box">
+      <div style="font-size:20px">ⓘ</div>
+      <div>
+        <strong>Перед началом</strong>
+        <p>Выбери папку для конспектов. Доступ к системному звуку и обработка лекций будут подключены отдельно.</p>
+      </div>
+    </div>
+
+    <div class="home-actions">
+      <button class="btn btn-primary" id="start-button">Начать конспектирование →</button>
+    </div>
+  </section>
+
+  <!-- ЭКРАН ЗАПИСИ -->
+  <section class="screen record-screen" id="record-screen">
+    <div class="record-header">
+      <div>
+        <div class="record-title">Текущая лекция</div>
+        <div class="muted" style="font-size:11px;margin-top:5px" id="record-subtitle">Демонстрационный режим</div>
+      </div>
+      <div class="record-indicator">
+        <span class="record-dot"></span>
+        <span id="record-status">Идёт запись · Демо</span>
+      </div>
+    </div>
+
+    <div class="record-grid">
+      <section class="pane">
+        <div class="pane-heading">
+          <h2>✎ Конспект лекции</h2>
+          <span class="muted" style="font-size:10px">В реальном времени</span>
+        </div>
+        <div class="pane-body live-note" id="live-note">
+          <div class="muted">Ожидание начала обработки лекции…</div>
+        </div>
+      </section>
+
+      <div class="right-stack">
+        <section class="pane">
+          <div class="pane-heading">
+            <h2>▧ Описание слайдов</h2>
+            <span class="count" id="slide-count">0 слайдов</span>
+          </div>
+          <div class="slide-strip" id="slide-strip">
+            <div class="question-placeholder" style="min-width:100%">
+              <div>
+                <div style="font-size:26px">▧</div>
+                Здесь будут появляться<br>описания слайдов
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="pane">
+          <div class="pane-heading">
+            <h2>◎ Вопросы и ответы</h2>
+            <span class="count" id="question-count">0 вопросов</span>
+          </div>
+          <div class="question-placeholder" id="question-area">
+            <div>
+              <div style="font-size:26px">◎</div>
+              <strong>Место для вопросов</strong>
+              <div style="font-size:11px;margin-top:7px">
+                Обнаруженные вопросы будут<br>показаны в этом разделе.
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <div class="record-controls">
+      <div class="control-left">
+        <span class="muted" style="align-self:center;font-size:11px" id="elapsed">Демо-режим</span>
+      </div>
+      <div class="control-right">
+        <button class="btn btn-danger" id="cancel-button">Отменить конспект</button>
+        <button class="btn btn-primary" id="save-button">Сохранить конспект</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ПРОСМОТР СОХРАНЁННОГО КОНСПЕКТА -->
+  <section class="screen view-screen" id="view-screen">
+    <div class="view-toolbar">
+      <div class="view-toolbar-left">
+        <button class="btn btn-small" id="back-button">← Назад</button>
+        <span class="muted" style="font-size:11px">Просмотр конспекта</span>
+      </div>
+      <div class="view-toolbar-right">
+        <select class="mode-select" id="view-mode" aria-label="Режим просмотра">
+          <option value="full">Полный</option>
+          <option value="short">Сжатый</option>
+          <option value="super">Суперсжатый</option>
+        </select>
+        <button class="btn btn-small" id="close-note">✕</button>
+      </div>
+    </div>
+    <article class="document" id="document-content"></article>
+  </section>
+</main>
+
+<!-- МОДАЛЬНОЕ ОКНО СОГЛАСИЯ -->
+<div class="overlay" id="consent-modal">
+  <div class="modal">
+  <div style="display:flex;align-items:center;gap:12px;margin-bottom:20px">
+    <div style="
+      width:46px;height:46px;border-radius:12px;
+      display:grid;place-items:center;
+      background:#302b4a;font-size:23px">
+      🎙
+    </div>
+    <div>
+      <h2 style="margin:0 0 5px">Новая лекция</h2>
+      <div style="color:#9294a7;font-size:11px">
+        Подготовка к конспектированию
+      </div>
+    </div>
+  </div>
+
+  <div class="folder-box" style="margin-bottom:14px">
+    <div style="display:flex;gap:10px;align-items:center">
+      <div style="font-size:22px">📁</div>
+      <div style="min-width:0;flex:1">
+        <div style="font-weight:600;margin-bottom:5px">
+          Папка сохранения
+        </div>
+        <div id="modal-folder-path"
+          style="color:#9294a7;font-size:11px;overflow-wrap:anywhere">
+          Папка не выбрана
+        </div>
+      </div>
+      <button class="btn btn-small" id="modal-choose-folder">
+        Выбрать
+      </button>
+    </div>
+  </div>
+
+  <div class="folder-box" style="margin-bottom:14px">
+    <div style="display:flex;gap:10px;align-items:flex-start">
+      <div style="font-size:21px">🔊</div>
+      <div>
+        <strong>Системный звук</strong>
+        <p style="margin:6px 0 0">
+          Для записи лекции понадобится настроить захват
+          системного звука. Сейчас запись ещё не подключена.
+        </p>
+      </div>
+    </div>
+  </div>
+
+  <div class="folder-box">
+    <div style="display:flex;gap:10px;align-items:flex-start">
+      <div style="font-size:21px">🖥</div>
+      <div>
+        <strong>Материалы лекции</strong>
+        <p style="margin:6px 0 0">
+          Получение изображений слайдов и их анализ будут
+          подключены на следующем этапе.
+        </p>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-actions">
+    <button class="btn" id="consent-cancel">Назад</button>
+    <button class="btn btn-primary" id="consent-accept">
+      Начать →
+    </button>
+  </div>
+</div>
+</div>
+
+<!-- НАЗВАНИЕ КОНСПЕКТА -->
+<div class="overlay" id="save-modal">
+  <div class="modal">
+    <h2>Сохранить конспект</h2>
+    <p>Укажи название, под которым конспект будет отображаться в библиотеке.</p>
+    <input id="note-title" placeholder="Например: Введение в психологию"
+      style="width:100%;padding:12px;background:#111219;color:white;border:1px solid #3a3c4c;border-radius:8px;outline:none">
+    <div class="modal-actions">
+      <button class="btn" id="save-cancel">Назад</button>
+      <button class="btn btn-primary" id="save-confirm">Сохранить</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+  
+  
+
+const $ = id => document.getElementById(id);
+
+let currentScreen = 'home';
+let folderName = '';
+
+folderName = localStorage.getItem('lectureNotesFolder') || '';
+
+let activeNote = null;
+let recording = false;
+let paused = false;
+let demoStep = 0;
+let notes = [];
+let slides = [];
+let questions = [];
+
+const demoNotes = [
+  {
+    title: 'Введение в тему',
+    topic: 'ОБЩИЕ ЛЕКЦИИ',
+    date: 'Демо-конспект',
+    full: 'Введение в тему\n\nОсновная мысль: изучение темы начинается с определения ключевых понятий.\n\nВажно понимать взаимосвязи между основными элементами системы.',
+    short: 'Тема: введение.\nОсновная мысль: определения и взаимосвязи ключевых понятий.',
+    super: 'Введение → ключевые понятия → взаимосвязи.'
+  },
+  {
+    title: 'Основные понятия',
+    topic: 'ОБЩИЕ ЛЕКЦИИ',
+    date: 'Демо-конспект',
+    full: 'Основные понятия\n\n1. Определение предмета.\n2. Основные принципы.\n3. Практическое применение.\n\nСлайд 1: обзор предмета.\n\nВопрос: почему это важно?\nОтвет: понятия помогают систематизировать информацию.',
+    short: 'Основы предмета, принципы и применение. Вопрос: почему важно? Ответ: для систематизации информации.',
+    super: 'Предмет → принципы → применение. Вопрос: зачем? Для систематизации.'
+  }
+];
+
+function toast(message) {
+  $('toast').textContent = message;
+  $('toast').classList.add('show');
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => $('toast').classList.remove('show'), 3000);
+}
+
+function showScreen(name) {
+  currentScreen = name;
+  document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
+  $(name + '-screen').classList.add('active');
+
+  const labels = {
+    home: 'Главная',
+    record: 'Конспектирование',
+    view: activeNote ? activeNote.title : 'Конспект'
+  };
+
+  $('breadcrumb').innerHTML =
+    'Smart-Notes <span> / </span> <strong>' + escapeHtml(labels[name]) + '</strong>';
+
+  $('sidebar').classList.toggle('locked', recording);
+  updateSidebar();
+}
+
+function escapeHtml(text) {
+  return String(text).replace(/[&<>"']/g, char => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;',
+    '"': '&quot;', "'": '&#39;'
+  })[char]);
+}
+
+function updateSidebar() {
+  const disabled = recording;
+  $('choose-folder').disabled = disabled;
+  $('change-folder').disabled = disabled;
+
+  document.querySelectorAll('.note-item').forEach(item => {
+    item.style.pointerEvents = disabled ? 'none' : '';
+  });
+
+  $('start-button').disabled = recording;
+  $('note-count').textContent = notes.length;
+  $('folder-path').textContent = folderName || 'Папка не выбрана';
+  $('choose-folder').hidden = !!folderName;
+  $('change-folder').hidden = !folderName;
+
+  if (!notes.length) {
+    $('library').innerHTML = `
+      <div class="empty-library">
+        <div style="font-size:28px;margin-bottom:8px">▤</div>
+        Здесь пока нет конспектов.<br>
+        Сохрани первую лекцию,<br>и она появится здесь.
+      </div>`;
+    return;
+  }
+
+  const groups = {};
+  notes.forEach(note => {
+    const topic = note.topic || 'БЕЗ ТЕМЫ';
+    (groups[topic] ||= []).push(note);
+  });
+
+  $('library').innerHTML = Object.entries(groups).map(([topic, items]) => `
+    <div class="topic">${escapeHtml(topic)}</div>
+    ${items.map(note => `
+      <div class="note-item ${activeNote === note ? 'selected' : ''}"
+        data-note-id="${note.id}">
+        <div class="note-icon">.MD</div>
+        <div style="min-width:0;flex:1">
+          <div class="note-name">${escapeHtml(note.title)}</div>
+          <div class="note-meta">${escapeHtml(note.date || 'Конспект')}</div>
+        </div>
+      </div>`).join('')}
+  `).join('');
+
+  document.querySelectorAll('.note-item').forEach(item => {
+    item.addEventListener('click', () => {
+      const note = notes.find(n => n.id === item.dataset.noteId);
+      if (note && !recording) openNote(note);
+    });
+  });
+}
+
+function openNote(note) {
+  if (recording) return;
+  activeNote = note;
+  $('view-mode').value = 'full';
+  renderDocument();
+  showScreen('view');
+}
+
+function renderDocument() {
+  if (!activeNote) return;
+
+  const mode = $('view-mode').value;
+  const text = activeNote[mode] || activeNote.full || '';
+  const sections = text.split(/\n\n+/);
+
+  let html = `<h1>${escapeHtml(activeNote.title)}</h1>
+    <p class="muted">Формат Markdown · ${escapeHtml(activeNote.date || '')}</p>`;
+
+  sections.forEach(section => {
+    const safe = escapeHtml(section);
+    if (/^Вопрос:/.test(section)) {
+      html += `<div class="doc-callout"><strong>${safe.replace(/\n/g, '<br>')}</strong></div>`;
+    } else if (/^Слайд \d+:/.test(section)) {
+      html += `<p><span class="slide-ref">${safe}</span></p>`;
+    } else if (/^\d+\./.test(section)) {
+      html += `<p>${safe.replace(/\n/g, '<br>')}</p>`;
+    } else {
+      html += `<p>${safe.replace(/\n/g, '<br>')}</p>`;
+    }
+  });
+
+  $('document-content').innerHTML = html;
+}
+
+function resetDemo() {
+  demoStep = 0;
+  slides = [];
+  questions = [];
+  $('live-note').innerHTML = '<div class="muted">Ожидание данных лекции…</div>';
+  $('slide-strip').innerHTML = `
+    <div class="question-placeholder" style="min-width:100%">
+      <div>▧<br>Здесь будут описания слайдов</div>
+    </div>`;
+  $('question-area').innerHTML = `
+    <div class="question-placeholder">
+      <div>◎<br>Место для вопросов</div>
+    </div>`;
+  $('slide-count').textContent = '0 слайдов';
+  $('question-count').textContent = '0 вопросов';
+}
+
+function addDemoStep() {
+  if (!recording || paused) return;
+
+  demoStep++;
+
+  const samples = [
+    {
+      text: 'Введение в тему\n\nСегодня рассмотрим основные понятия и принципы, которые помогут понять тему лекции.',
+      slide: 'Обзор темы и основные цели лекции.',
+    },
+    {
+      text: 'Ключевые понятия\n\nДля понимания предмета важно выделить основные определения и установить связи между ними.',
+      slide: 'Схема основных понятий и их взаимосвязей.',
+    },
+    {
+      text: 'Практическое применение\n\nТеоретические принципы помогают объяснить реальные процессы и использовать знания на практике.',
+      slide: 'Примеры применения теории на практике.',
+    }
+  ];
+
+  const sample = samples[(demoStep - 1) % samples.length];
+
+  $('live-note').innerHTML += `
+    <h3>${escapeHtml(sample.text.split('\n')[0])}</h3>
+    <p>${escapeHtml(sample.text.split('\n\n')[1])}</p>
+    <p><span class="slide-ref">Слайд ${demoStep}</span></p>`;
+
+  $('live-note').scrollTop = $('live-note').scrollHeight;
+
+  slides.push({ title: 'Слайд ' + demoStep, text: sample.slide });
+
+  $('slide-strip').innerHTML = slides.map(slide => `
+    <article class="slide-card">
+      <div class="slide-preview">▧</div>
+      <strong>${escapeHtml(slide.title)}</strong>
+      <p>${escapeHtml(slide.text)}</p>
+    </article>`).join('');
+
+  $('slide-count').textContent = slides.length + ' слайдов';
+
+  // Демонстрационный вопрос на каждом третьем шаге.
+  if (demoStep % 3 === 0) {
+    paused = true;
+    questions.push({
+      question: 'Как связаны основные понятия темы?',
+      answer: 'В демонстрации ответ условный. Реальный ответ должен формироваться из содержания лекции.'
+    });
+
+    const q = questions[questions.length - 1];
+
+    $('question-count').textContent = questions.length + ' вопросов';
+    $('question-area').innerHTML = `
+      <div class="question-box">
+        <h3>Вопрос ${questions.length}</h3>
+        <p><strong>Вопрос:</strong> ${escapeHtml(q.question)}</p>
+        <p><strong>Ответ:</strong> ${escapeHtml(q.answer)}</p>
+        <button class="btn btn-primary btn-small" id="continue-button">
+          Конспектировать дальше
+        </button>
+      </div>`;
+
+    $('record-status').textContent = 'Пауза · вопрос';
+    $('status-text').textContent = 'Ожидание продолжения';
+    $('status-dot').style.background = '#ffbe79';
+
+    $('continue-button').addEventListener('click', () => {
+      paused = false;
+      $('question-area').innerHTML = `
+        <div class="question-placeholder">
+          <div>◎<br>Место для вопросов</div>
+        </div>`;
+      $('record-status').textContent = 'Идёт запись · Демо';
+      $('status-text').textContent = 'Демо-конспектирование';
+      $('status-dot').style.background = 'var(--green)';
+      toast('Демонстрация продолжается');
+      addDemoStep();
+    });
+  }
+}
+
+function startRecording() {
+  if (recording) return;
+
+  recording = true;
+  paused = false;
+  resetDemo();
+  $('status-text').textContent = 'Демо-конспектирование';
+  $('status-dot').style.background = 'var(--red)';
+  showScreen('record');
+
+  // Это имитация работы интерфейса, а не запись системного звука.
+  addDemoStep();
+}
+
+function stopRecording() {
+  recording = false;
+  paused = false;
+  $('status-text').textContent = 'Готово к работе';
+  $('status-dot').style.background = 'var(--green)';
+  showScreen('home');
+}
+
+function getMarkdown(note) {
+  return `# ${note.title}
+
+> Дата: ${note.date}
+> Тема: ${note.topic}
+
+## Конспект
+
+${note.full}
+
+## Описания слайдов
+
+${(note.slides || []).map((slide, i) =>
+  `### Слайд ${i + 1}\n\n${slide.text}`).join('\n\n')}
+
+## Вопросы и ответы
+
+${(note.questions || []).map(q =>
+  `**Вопрос:** ${q.question}\n\n**Ответ:** ${q.answer}`).join('\n\n')}
+`;
+}
+
+async function saveNote() {
+  const title = $('note-title').value.trim();
+
+  if (!title) {
+    toast('Введи название конспекта');
+    return;
+  }
+
+  if (!folderName) {
+    toast('Сначала выбери папку для конспектов');
+    return;
+  }
+
+  const full = $('live-note').innerText.trim();
+
+  // Проверяем именно текст, а не счётчик demoStep.
+  if (!full || full.trim().length < 10) {
+  toast('Нет текста для сохранения. Сначала начни конспектирование.');
+  return;
+  }
+
+  const note = {
+    id: String(Date.now()),
+    title,
+    topic: 'МОИ ЛЕКЦИИ',
+    date: new Date().toLocaleDateString('ru-RU'),
+    full,
+    short: full.split('\n').filter(Boolean).slice(0, 3).join('\n'),
+    super: full.split('\n').filter(Boolean).slice(0, 1).join(''),
+    slides: [...slides],
+    questions: [...questions]
+  };
+
+  try {
+    const result = await window.electronAPI.saveNote(
+      folderName,
+      title,
+      getMarkdown(note)
+    );
+
+    if (!result || !result.success) {
+      throw new Error('Electron не подтвердил сохранение файла.');
+    }
+
+    notes.unshift(note);
+    activeNote = note;
+
+    $('save-modal').classList.remove('open');
+    stopRecording();
+    updateSidebar();
+
+    toast('Конспект сохранён!');
+    console.log('Путь сохранённого файла:', result.path);
+  } catch (error) {
+    console.error('Ошибка сохранения:', error);
+    toast('Не удалось сохранить: ' + error.message);
+  }
+}
+
+
+
+
+
+$('choose-folder').addEventListener('click', async () => {
+  if (recording) return;
+
+  try {
+    const selectedPath = await window.electronAPI.chooseFolder();
+
+    // Пользователь нажал «Отмена».
+    if (!selectedPath) return;
+
+    folderName = selectedPath;
+
+    // Показываем выбранную папку в интерфейсе.
+    $('folder-path').textContent = folderName;
+    $('choose-folder').hidden = true;
+    $('change-folder').hidden = false;
+
+    // Запоминаем выбор для следующего запуска.
+    localStorage.setItem('lectureNotesFolder', folderName);
+
+    updateSidebar();
+    toast('Папка выбрана успешно');
+  } catch (error) {
+    console.error('Не удалось выбрать папку:', error);
+    toast('Не удалось открыть окно выбора папки');
+  }
+});
+
+$('change-folder').addEventListener('click', async () => {
+  if (recording) return;
+
+  try {
+    const selectedPath = await window.electronAPI.chooseFolder();
+    if (!selectedPath) return;
+
+    folderName = selectedPath;
+    localStorage.setItem('lectureNotesFolder', folderName);
+
+    updateSidebar();
+    toast('Папка изменена');
+  } catch (error) {
+    console.error('Не удалось изменить папку:', error);
+    toast('Не удалось изменить папку');
+  }
+});
+
+
+
+
+$('start-button').addEventListener('click', () => {
+  $('modal-folder-path').textContent =
+    folderName || 'Папка не выбрана';
+
+  $('consent-modal').classList.add('open');
+});
+
+$('consent-cancel').addEventListener('click', () => {
+  $('consent-modal').classList.remove('open');
+});
+
+$('consent-accept').addEventListener('click', () => {
+  if (!folderName) {
+    toast('Сначала выбери папку для конспектов');
+    return;
+  }
+
+  $('consent-modal').classList.remove('open');
+  startRecording();
+});
+
+$('cancel-button').addEventListener('click', () => {
+  if (!confirm('Отменить конспектирование без сохранения?')) return;
+  stopRecording();
+  resetDemo();
+  toast('Демонстрационное конспектирование отменено');
+});
+
+$('save-button').addEventListener('click', () => {
+  console.log('Нажата кнопка «Сохранить конспект»');
+
+  $('note-title').value =
+    'Лекция ' + new Date().toLocaleDateString('ru-RU');
+
+  $('save-modal').classList.add('open');
+  console.log('Окно сохранения:', $('save-modal').className);
+  console.log('Окно:', $('save-modal'));
+  console.log('Видимость:', getComputedStyle($('save-modal')).display);
+  console.log('Размер:', $('save-modal').getBoundingClientRect());
+
+  $('note-title').focus();
+});
+
+$('save-cancel').addEventListener('click', () => {
+  $('save-modal').classList.remove('open');
+});
+
+$('save-confirm').addEventListener('click', async () => {
+  console.log('Нажата кнопка подтверждения сохранения');
+  await saveNote();
+});
+
+
+
+$('back-button').addEventListener('click', () => showScreen('home'));
+$('close-note').addEventListener('click', () => {
+  activeNote = null;
+  showScreen('home');
+});
+
+$('view-mode').addEventListener('change', renderDocument);
+
+$('modal-choose-folder').addEventListener('click', async () => {
+  try {
+    const selectedPath = await window.electronAPI.chooseFolder();
+
+    if (!selectedPath) return;
+
+    folderName = selectedPath;
+    localStorage.setItem('lectureNotesFolder', folderName);
+
+    $('modal-folder-path').textContent = folderName;
+
+    updateSidebar();
+    toast('Папка выбрана');
+  } catch (error) {
+    console.error(error);
+    toast('Не удалось выбрать папку');
+  }
+});
+
+updateSidebar();
+</script>
+</body>
+</html>
