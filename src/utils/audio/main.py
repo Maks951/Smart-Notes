@@ -4,9 +4,9 @@ import logging
 import signal
 import threading
 
-from audio_capture import SystemAudioCapture
-from stt_engine import STTEngine
-from text_storage import SQLiteTextStorage
+from src.utils.audio.audio_capture import SystemAudioCapture
+from src.utils.audio.stt_engine import STTEngine
+from src.utils.audio.text_storage import SQLiteTextStorage
 
 
 def main() -> None:

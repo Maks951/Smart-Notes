@@ -26,14 +26,6 @@ class SQLiteTextStorage:
             )
         """)
 
-        # Очищаем записи при запуске программы
-        self.conn.execute("DELETE FROM transcriptions")
-
-        # Сбрасываем счётчик ID
-        self.conn.execute(
-            "DELETE FROM sqlite_sequence WHERE name = 'transcriptions'"
-        )
-
         self.conn.commit()
 
     def add_text(self, text: str) -> None:

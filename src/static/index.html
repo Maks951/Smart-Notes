@@ -682,7 +682,7 @@ p { line-height: 1.7; }
       <div style="font-size:20px">ⓘ</div>
       <div>
         <strong>Перед началом</strong>
-        <p>Выбери папку для конспектов. Доступ к системному звуку и обработка лекций будут подключены отдельно.</p>
+        <p>Выбери папку для конспектов. Проверь источник звука. Расшифровка и выбранные снимки экрана отправляются провайдеру ИИ.</p>
       </div>
     </div>
 
@@ -696,11 +696,11 @@ p { line-height: 1.7; }
     <div class="record-header">
       <div>
         <div class="record-title">Текущая лекция</div>
-        <div class="muted" style="font-size:11px;margin-top:5px" id="record-subtitle">Демонстрационный режим</div>
+        <div class="muted" style="font-size:11px;margin-top:5px" id="record-subtitle">Подключение…</div>
       </div>
       <div class="record-indicator">
         <span class="record-dot"></span>
-        <span id="record-status">Идёт запись · Демо</span>
+        <span id="record-status">Ожидание начала</span>
       </div>
     </div>
 
@@ -710,7 +710,7 @@ p { line-height: 1.7; }
           <h2>✎ Конспект лекции</h2>
           <span class="muted" style="font-size:10px">В реальном времени</span>
         </div>
-        <div class="pane-body live-note" id="live-note">
+        <div style="padding:10px"><textarea id="transcript" placeholder="Вставьте фрагмент расшифровки" style="width:100%"></textarea><button class="btn btn-small" id="send-text">Добавить текст</button></div><div class="pane-body live-note" style="white-space:pre-wrap" id="live-note">
           <div class="muted">Ожидание начала обработки лекции…</div>
         </div>
       </section>
@@ -751,7 +751,7 @@ p { line-height: 1.7; }
 
     <div class="record-controls">
       <div class="control-left">
-        <span class="muted" style="align-self:center;font-size:11px" id="elapsed">Демо-режим</span>
+        <span class="muted" style="align-self:center;font-size:11px" id="elapsed">Ожидание начала</span>
       </div>
       <div class="control-right">
         <button class="btn btn-danger" id="cancel-button">Отменить конспект</button>
@@ -823,7 +823,7 @@ p { line-height: 1.7; }
         <strong>Системный звук</strong>
         <p style="margin:6px 0 0">
           Для записи лекции понадобится настроить захват
-          системного звука. Сейчас запись ещё не подключена.
+          системного звука. Захват включается настройкой CAPTURE_MODE=system (Windows).
         </p>
       </div>
     </div>
@@ -835,8 +835,7 @@ p { line-height: 1.7; }
       <div>
         <strong>Материалы лекции</strong>
         <p style="margin:6px 0 0">
-          Получение изображений слайдов и их анализ будут
-          подключены на следующем этапе.
+          Если включён захват экрана, снимки основного монитора отправляются в GigaChat. Уберите с экрана личные данные.
         </p>
       </div>
     </div>
@@ -867,496 +866,5 @@ p { line-height: 1.7; }
 
 <div id="toast"></div>
 
-<script>
-  
-  
-
-const $ = id => document.getElementById(id);
-
-let currentScreen = 'home';
-let folderName = '';
-
-folderName = localStorage.getItem('lectureNotesFolder') || '';
-
-let activeNote = null;
-let recording = false;
-let paused = false;
-let demoStep = 0;
-let notes = [];
-let slides = [];
-let questions = [];
-
-const demoNotes = [
-  {
-    title: 'Введение в тему',
-    topic: 'ОБЩИЕ ЛЕКЦИИ',
-    date: 'Демо-конспект',
-    full: 'Введение в тему\n\nОсновная мысль: изучение темы начинается с определения ключевых понятий.\n\nВажно понимать взаимосвязи между основными элементами системы.',
-    short: 'Тема: введение.\nОсновная мысль: определения и взаимосвязи ключевых понятий.',
-    super: 'Введение → ключевые понятия → взаимосвязи.'
-  },
-  {
-    title: 'Основные понятия',
-    topic: 'ОБЩИЕ ЛЕКЦИИ',
-    date: 'Демо-конспект',
-    full: 'Основные понятия\n\n1. Определение предмета.\n2. Основные принципы.\n3. Практическое применение.\n\nСлайд 1: обзор предмета.\n\nВопрос: почему это важно?\nОтвет: понятия помогают систематизировать информацию.',
-    short: 'Основы предмета, принципы и применение. Вопрос: почему важно? Ответ: для систематизации информации.',
-    super: 'Предмет → принципы → применение. Вопрос: зачем? Для систематизации.'
-  }
-];
-
-function toast(message) {
-  $('toast').textContent = message;
-  $('toast').classList.add('show');
-  clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => $('toast').classList.remove('show'), 3000);
-}
-
-function showScreen(name) {
-  currentScreen = name;
-  document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
-  $(name + '-screen').classList.add('active');
-
-  const labels = {
-    home: 'Главная',
-    record: 'Конспектирование',
-    view: activeNote ? activeNote.title : 'Конспект'
-  };
-
-  $('breadcrumb').innerHTML =
-    'Smart-Notes <span> / </span> <strong>' + escapeHtml(labels[name]) + '</strong>';
-
-  $('sidebar').classList.toggle('locked', recording);
-  updateSidebar();
-}
-
-function escapeHtml(text) {
-  return String(text).replace(/[&<>"']/g, char => ({
-    '&': '&amp;', '<': '&lt;', '>': '&gt;',
-    '"': '&quot;', "'": '&#39;'
-  })[char]);
-}
-
-function updateSidebar() {
-  const disabled = recording;
-  $('choose-folder').disabled = disabled;
-  $('change-folder').disabled = disabled;
-
-  document.querySelectorAll('.note-item').forEach(item => {
-    item.style.pointerEvents = disabled ? 'none' : '';
-  });
-
-  $('start-button').disabled = recording;
-  $('note-count').textContent = notes.length;
-  $('folder-path').textContent = folderName || 'Папка не выбрана';
-  $('choose-folder').hidden = !!folderName;
-  $('change-folder').hidden = !folderName;
-
-  if (!notes.length) {
-    $('library').innerHTML = `
-      <div class="empty-library">
-        <div style="font-size:28px;margin-bottom:8px">▤</div>
-        Здесь пока нет конспектов.<br>
-        Сохрани первую лекцию,<br>и она появится здесь.
-      </div>`;
-    return;
-  }
-
-  const groups = {};
-  notes.forEach(note => {
-    const topic = note.topic || 'БЕЗ ТЕМЫ';
-    (groups[topic] ||= []).push(note);
-  });
-
-  $('library').innerHTML = Object.entries(groups).map(([topic, items]) => `
-    <div class="topic">${escapeHtml(topic)}</div>
-    ${items.map(note => `
-      <div class="note-item ${activeNote === note ? 'selected' : ''}"
-        data-note-id="${note.id}">
-        <div class="note-icon">.MD</div>
-        <div style="min-width:0;flex:1">
-          <div class="note-name">${escapeHtml(note.title)}</div>
-          <div class="note-meta">${escapeHtml(note.date || 'Конспект')}</div>
-        </div>
-      </div>`).join('')}
-  `).join('');
-
-  document.querySelectorAll('.note-item').forEach(item => {
-    item.addEventListener('click', () => {
-      const note = notes.find(n => n.id === item.dataset.noteId);
-      if (note && !recording) openNote(note);
-    });
-  });
-}
-
-function openNote(note) {
-  if (recording) return;
-  activeNote = note;
-  $('view-mode').value = 'full';
-  renderDocument();
-  showScreen('view');
-}
-
-function renderDocument() {
-  if (!activeNote) return;
-
-  const mode = $('view-mode').value;
-  const text = activeNote[mode] || activeNote.full || '';
-  const sections = text.split(/\n\n+/);
-
-  let html = `<h1>${escapeHtml(activeNote.title)}</h1>
-    <p class="muted">Формат Markdown · ${escapeHtml(activeNote.date || '')}</p>`;
-
-  sections.forEach(section => {
-    const safe = escapeHtml(section);
-    if (/^Вопрос:/.test(section)) {
-      html += `<div class="doc-callout"><strong>${safe.replace(/\n/g, '<br>')}</strong></div>`;
-    } else if (/^Слайд \d+:/.test(section)) {
-      html += `<p><span class="slide-ref">${safe}</span></p>`;
-    } else if (/^\d+\./.test(section)) {
-      html += `<p>${safe.replace(/\n/g, '<br>')}</p>`;
-    } else {
-      html += `<p>${safe.replace(/\n/g, '<br>')}</p>`;
-    }
-  });
-
-  $('document-content').innerHTML = html;
-}
-
-function resetDemo() {
-  demoStep = 0;
-  slides = [];
-  questions = [];
-  $('live-note').innerHTML = '<div class="muted">Ожидание данных лекции…</div>';
-  $('slide-strip').innerHTML = `
-    <div class="question-placeholder" style="min-width:100%">
-      <div>▧<br>Здесь будут описания слайдов</div>
-    </div>`;
-  $('question-area').innerHTML = `
-    <div class="question-placeholder">
-      <div>◎<br>Место для вопросов</div>
-    </div>`;
-  $('slide-count').textContent = '0 слайдов';
-  $('question-count').textContent = '0 вопросов';
-}
-
-function addDemoStep() {
-  if (!recording || paused) return;
-
-  demoStep++;
-
-  const samples = [
-    {
-      text: 'Введение в тему\n\nСегодня рассмотрим основные понятия и принципы, которые помогут понять тему лекции.',
-      slide: 'Обзор темы и основные цели лекции.',
-    },
-    {
-      text: 'Ключевые понятия\n\nДля понимания предмета важно выделить основные определения и установить связи между ними.',
-      slide: 'Схема основных понятий и их взаимосвязей.',
-    },
-    {
-      text: 'Практическое применение\n\nТеоретические принципы помогают объяснить реальные процессы и использовать знания на практике.',
-      slide: 'Примеры применения теории на практике.',
-    }
-  ];
-
-  const sample = samples[(demoStep - 1) % samples.length];
-
-  $('live-note').innerHTML += `
-    <h3>${escapeHtml(sample.text.split('\n')[0])}</h3>
-    <p>${escapeHtml(sample.text.split('\n\n')[1])}</p>
-    <p><span class="slide-ref">Слайд ${demoStep}</span></p>`;
-
-  $('live-note').scrollTop = $('live-note').scrollHeight;
-
-  slides.push({ title: 'Слайд ' + demoStep, text: sample.slide });
-
-  $('slide-strip').innerHTML = slides.map(slide => `
-    <article class="slide-card">
-      <div class="slide-preview">▧</div>
-      <strong>${escapeHtml(slide.title)}</strong>
-      <p>${escapeHtml(slide.text)}</p>
-    </article>`).join('');
-
-  $('slide-count').textContent = slides.length + ' слайдов';
-
-  // Демонстрационный вопрос на каждом третьем шаге.
-  if (demoStep % 3 === 0) {
-    paused = true;
-    questions.push({
-      question: 'Как связаны основные понятия темы?',
-      answer: 'В демонстрации ответ условный. Реальный ответ должен формироваться из содержания лекции.'
-    });
-
-    const q = questions[questions.length - 1];
-
-    $('question-count').textContent = questions.length + ' вопросов';
-    $('question-area').innerHTML = `
-      <div class="question-box">
-        <h3>Вопрос ${questions.length}</h3>
-        <p><strong>Вопрос:</strong> ${escapeHtml(q.question)}</p>
-        <p><strong>Ответ:</strong> ${escapeHtml(q.answer)}</p>
-        <button class="btn btn-primary btn-small" id="continue-button">
-          Конспектировать дальше
-        </button>
-      </div>`;
-
-    $('record-status').textContent = 'Пауза · вопрос';
-    $('status-text').textContent = 'Ожидание продолжения';
-    $('status-dot').style.background = '#ffbe79';
-
-    $('continue-button').addEventListener('click', () => {
-      paused = false;
-      $('question-area').innerHTML = `
-        <div class="question-placeholder">
-          <div>◎<br>Место для вопросов</div>
-        </div>`;
-      $('record-status').textContent = 'Идёт запись · Демо';
-      $('status-text').textContent = 'Демо-конспектирование';
-      $('status-dot').style.background = 'var(--green)';
-      toast('Демонстрация продолжается');
-      addDemoStep();
-    });
-  }
-}
-
-function startRecording() {
-  if (recording) return;
-
-  recording = true;
-  paused = false;
-  resetDemo();
-  $('status-text').textContent = 'Демо-конспектирование';
-  $('status-dot').style.background = 'var(--red)';
-  showScreen('record');
-
-  // Это имитация работы интерфейса, а не запись системного звука.
-  addDemoStep();
-}
-
-function stopRecording() {
-  recording = false;
-  paused = false;
-  $('status-text').textContent = 'Готово к работе';
-  $('status-dot').style.background = 'var(--green)';
-  showScreen('home');
-}
-
-function getMarkdown(note) {
-  return `# ${note.title}
-
-> Дата: ${note.date}
-> Тема: ${note.topic}
-
-## Конспект
-
-${note.full}
-
-## Описания слайдов
-
-${(note.slides || []).map((slide, i) =>
-  `### Слайд ${i + 1}\n\n${slide.text}`).join('\n\n')}
-
-## Вопросы и ответы
-
-${(note.questions || []).map(q =>
-  `**Вопрос:** ${q.question}\n\n**Ответ:** ${q.answer}`).join('\n\n')}
-`;
-}
-
-async function saveNote() {
-  const title = $('note-title').value.trim();
-
-  if (!title) {
-    toast('Введи название конспекта');
-    return;
-  }
-
-  if (!folderName) {
-    toast('Сначала выбери папку для конспектов');
-    return;
-  }
-
-  const full = $('live-note').innerText.trim();
-
-  // Проверяем именно текст, а не счётчик demoStep.
-  if (!full || full.trim().length < 10) {
-  toast('Нет текста для сохранения. Сначала начни конспектирование.');
-  return;
-  }
-
-  const note = {
-    id: String(Date.now()),
-    title,
-    topic: 'МОИ ЛЕКЦИИ',
-    date: new Date().toLocaleDateString('ru-RU'),
-    full,
-    short: full.split('\n').filter(Boolean).slice(0, 3).join('\n'),
-    super: full.split('\n').filter(Boolean).slice(0, 1).join(''),
-    slides: [...slides],
-    questions: [...questions]
-  };
-
-  try {
-    const result = await window.electronAPI.saveNote(
-      folderName,
-      title,
-      getMarkdown(note)
-    );
-
-    if (!result || !result.success) {
-      throw new Error('Electron не подтвердил сохранение файла.');
-    }
-
-    notes.unshift(note);
-    activeNote = note;
-
-    $('save-modal').classList.remove('open');
-    stopRecording();
-    updateSidebar();
-
-    toast('Конспект сохранён!');
-    console.log('Путь сохранённого файла:', result.path);
-  } catch (error) {
-    console.error('Ошибка сохранения:', error);
-    toast('Не удалось сохранить: ' + error.message);
-  }
-}
-
-
-
-
-
-$('choose-folder').addEventListener('click', async () => {
-  if (recording) return;
-
-  try {
-    const selectedPath = await window.electronAPI.chooseFolder();
-
-    // Пользователь нажал «Отмена».
-    if (!selectedPath) return;
-
-    folderName = selectedPath;
-
-    // Показываем выбранную папку в интерфейсе.
-    $('folder-path').textContent = folderName;
-    $('choose-folder').hidden = true;
-    $('change-folder').hidden = false;
-
-    // Запоминаем выбор для следующего запуска.
-    localStorage.setItem('lectureNotesFolder', folderName);
-
-    updateSidebar();
-    toast('Папка выбрана успешно');
-  } catch (error) {
-    console.error('Не удалось выбрать папку:', error);
-    toast('Не удалось открыть окно выбора папки');
-  }
-});
-
-$('change-folder').addEventListener('click', async () => {
-  if (recording) return;
-
-  try {
-    const selectedPath = await window.electronAPI.chooseFolder();
-    if (!selectedPath) return;
-
-    folderName = selectedPath;
-    localStorage.setItem('lectureNotesFolder', folderName);
-
-    updateSidebar();
-    toast('Папка изменена');
-  } catch (error) {
-    console.error('Не удалось изменить папку:', error);
-    toast('Не удалось изменить папку');
-  }
-});
-
-
-
-
-$('start-button').addEventListener('click', () => {
-  $('modal-folder-path').textContent =
-    folderName || 'Папка не выбрана';
-
-  $('consent-modal').classList.add('open');
-});
-
-$('consent-cancel').addEventListener('click', () => {
-  $('consent-modal').classList.remove('open');
-});
-
-$('consent-accept').addEventListener('click', () => {
-  if (!folderName) {
-    toast('Сначала выбери папку для конспектов');
-    return;
-  }
-
-  $('consent-modal').classList.remove('open');
-  startRecording();
-});
-
-$('cancel-button').addEventListener('click', () => {
-  if (!confirm('Отменить конспектирование без сохранения?')) return;
-  stopRecording();
-  resetDemo();
-  toast('Демонстрационное конспектирование отменено');
-});
-
-$('save-button').addEventListener('click', () => {
-  console.log('Нажата кнопка «Сохранить конспект»');
-
-  $('note-title').value =
-    'Лекция ' + new Date().toLocaleDateString('ru-RU');
-
-  $('save-modal').classList.add('open');
-  console.log('Окно сохранения:', $('save-modal').className);
-  console.log('Окно:', $('save-modal'));
-  console.log('Видимость:', getComputedStyle($('save-modal')).display);
-  console.log('Размер:', $('save-modal').getBoundingClientRect());
-
-  $('note-title').focus();
-});
-
-$('save-cancel').addEventListener('click', () => {
-  $('save-modal').classList.remove('open');
-});
-
-$('save-confirm').addEventListener('click', async () => {
-  console.log('Нажата кнопка подтверждения сохранения');
-  await saveNote();
-});
-
-
-
-$('back-button').addEventListener('click', () => showScreen('home'));
-$('close-note').addEventListener('click', () => {
-  activeNote = null;
-  showScreen('home');
-});
-
-$('view-mode').addEventListener('change', renderDocument);
-
-$('modal-choose-folder').addEventListener('click', async () => {
-  try {
-    const selectedPath = await window.electronAPI.chooseFolder();
-
-    if (!selectedPath) return;
-
-    folderName = selectedPath;
-    localStorage.setItem('lectureNotesFolder', folderName);
-
-    $('modal-folder-path').textContent = folderName;
-
-    updateSidebar();
-    toast('Папка выбрана');
-  } catch (error) {
-    console.error(error);
-    toast('Не удалось выбрать папку');
-  }
-});
-
-updateSidebar();
-</script>
-</body>
-</html>
+<script src="/static/app.js"></script>
+</body></html>

@@ -1,20 +1,3 @@
-"""Core orchestration for Smart Notes.
-
-AI integrations are intentionally placeholders until the team agrees on their API
-contracts. Call start() before ingesting lecture utterances.
-"""
-
-'''Изменения
-
-_handle_question при except Exception и is notinstance добавляет qapairs.append(QAPair(question=question, answer=None))
-чтобы веб-сервер по answer=None отдавал на клиента команду отрисовать "Не удалось сгенерировать ответ",
-в остальном все остается также (состояния QUESTION_DETECTED и ANSWERING, кнопка Конспектировать дальше)
-
-подключить апи к generate_answer
-
-note_parts???
-
-'''
 from __future__ import annotations
 
 import asyncio
@@ -41,7 +24,6 @@ class AppState(Enum):
 
 @dataclass
 class NormaliseResult:
-    # TODO: align payload fields with the final stt_engine.py contract.
     payload: dict[str, Any]
     raw_text: str = ""
     used_fallback: bool = False
@@ -73,7 +55,9 @@ class Orchestrator:
         AppState.DONE: {AppState.IDLE},
     }
 
-    def __init__(self) -> None:
+    def __init__(self, ai) -> None:
+        self.ai = ai
+        self.slides = []
         self.state = AppState.IDLE
         self.pending: deque[NormaliseResult] = deque()
         self.leftover: list[NormaliseResult] = []
@@ -92,7 +76,6 @@ class Orchestrator:
         self._note_callbacks: list[Callback] = []
         self._qa_callbacks: list[Callback] = []
 
-    # Session and state
     def start(self) -> None:
         """Start a new lecture session. Use reset() or cancel() first if needed."""
         if self.state != AppState.IDLE:
@@ -105,7 +88,6 @@ class Orchestrator:
     def on_state_change(self, callback: Callback) -> None:
         self._state_callbacks.append(callback)
 
-    # Note and Q&A subscriptions
     def on_note_update(self, callback: Callback) -> None:
         self._note_callbacks.append(callback)
 
@@ -142,7 +124,6 @@ class Orchestrator:
         except Exception:
             logger.exception("Ошибка асинхронного callback состояния")
 
-    #вызов функций в массиве коллбеков
     async def _emit(self, callbacks: list[Callback], data: Any) -> None:
         for callback in tuple(callbacks):
             try:
@@ -158,13 +139,10 @@ class Orchestrator:
     async def _emit_qa(self) -> None:
         await self._emit(self._qa_callbacks, list(self.qa_pairs))
 
-    #добавление реплик и leftover в pending -> _spawn_processing
     async def ingest(self, data: NormaliseResult) -> None:
         if not isinstance(data, NormaliseResult):
             raise TypeError("ingest() ожидает NormaliseResult")
 
-        # Recheck intake while holding the same lock used by finalize(). This avoids
-        # accepting a new item just after finalization has drained the queue.
         async with self._pending_lock:
             if not self._accepting_input or self._stop_event.is_set():
                 raise RuntimeError("Оркестратор сейчас не принимает реплики")
@@ -181,9 +159,7 @@ class Orchestrator:
         logger.debug("Получена реплика; очередь: %d", queue_size)
         self._spawn_processing()
 
-    #проверка на незавершенную задачу -> отсутствует -> создаем новую _process_pending
     def _spawn_processing(self) -> None:
-        # Do not drain the queue while answering; wait for continue_conspecting().
         if (
             not self._accepting_input
             or self._stop_event.is_set()
@@ -194,7 +170,6 @@ class Orchestrator:
             return
         self._processing_task = asyncio.create_task(self._process_pending())
 
-    #хуйня для веб сервера
     async def process_now(self) -> None:
         """Retry queued/failed items explicitly; failed items are not hot-looped."""
         if self.state != AppState.CONSPECTING or self._stop_event.is_set():
@@ -208,9 +183,6 @@ class Orchestrator:
         if task is not None and task is not asyncio.current_task():
             await task
 
-    #переброс и очистка очереди -> закид всего в _process_batch -> при наличии pending
-    #и отсутствия leftover -> _spawn_processing (по новой короче)
-    #иначе _spawn_processing тупо запуститься при первом следующем ingest
     async def _process_pending(self) -> None:
         batch: list[NormaliseResult] = []
         try:
@@ -226,7 +198,6 @@ class Orchestrator:
                     if not should_continue:
                         break
         except asyncio.CancelledError:
-            # cancel()/reset() intentionally discard the current session afterwards.
             raise
         except Exception:
             logger.exception("Непредвиденная ошибка обработки очереди")
@@ -236,8 +207,6 @@ class Orchestrator:
             if self._processing_task is asyncio.current_task():
                 self._processing_task = None
 
-            # An ingest may have happened as the worker was about to exit. Start a
-            # new worker only when there is work and no failed older item to hot-loop.
             if (
                 not self._stop_event.is_set()
                 and self._accepting_input
@@ -248,7 +217,6 @@ class Orchestrator:
                 if restart:
                     self._spawn_processing()
 
-    #перекидка списка в leftover с проверками
     async def _store_leftover(self, items: list[NormaliseResult]) -> None:
         if not items:
             return
@@ -256,8 +224,6 @@ class Orchestrator:
             self.leftover.extend(items)
         logger.warning("Отложено необработанных реплик: %d", len(items))
 
-    #обработка пачки реплик (batch), если не было вопроса и ошибок -> True
-    #(ошибка -> False, найден вопрос -> False + дальнейшая его обработка) и запись оставшегося batch в leftover
     async def _process_batch(self, batch: list[NormaliseResult]) -> bool:
         """Process in order. Return False when the worker must pause."""
         normal_speech: list[NormaliseResult] = []
@@ -272,7 +238,6 @@ class Orchestrator:
                 normal_speech.append(item)
                 continue
 
-            # Save earlier speech before pausing on a question.
             if normal_speech:
                 failed = await self._append_batch_to_note(normal_speech)
                 if failed:
@@ -295,7 +260,6 @@ class Orchestrator:
                 await self._store_leftover(batch[index:])
                 return False
 
-            # The question is in Q&A; preserve all later utterances for after Continue.
             await self._store_leftover(batch[index + 1:])
             return False
 
@@ -306,11 +270,7 @@ class Orchestrator:
                 return False
         return True
 
-    # Question handling
 
-    #возвращение вопроса при его наличии, иначе None
-    #второй if для покрытия ситуации, где payload.get("question") пустой, но
-    #вопрос найден и raw_text не пустой, тогда выводим raw_text
     def _extract_question(self, item: NormaliseResult) -> str | None:
         """TODO: replace field names when the STT schema is agreed."""
         payload = item.payload
@@ -321,8 +281,6 @@ class Orchestrator:
             return item.raw_text.strip()
         return None
 
-    #верим регулярным выражениям наслово: вопрос уже был -> True, иначе False
-    #я не шарю и шарить в регулярках не хочу, так что удачи, Максон
     def _is_duplicate_question(self, question: str) -> bool:
         words = set(re.findall(r"\w+", question.casefold(), flags=re.UNICODE))
         if not words:
@@ -333,8 +291,6 @@ class Orchestrator:
                 return True
         return False
 
-    #попытка запустить _generate_answer, получилось -> закидываем вопрос с ответом в QAPair
-    #с запуском _emit_qa и возвращаем True, иначе при ошибке или остановке -> False
     async def _handle_question(self, question: str) -> bool:
         try:
             answer = await self._generate_answer(question)
@@ -359,14 +315,10 @@ class Orchestrator:
         await self._emit_qa()
         return True
 
-    #народная мудрость
     async def _generate_answer(self, question: str) -> str:
         """Demo stub; replace with the team's real answer API."""
-        await asyncio.sleep(0)
-        return f"[Тестовый ответ на вопрос: {question}]"
+        return await self.ai.chat("Ответь на вопрос по лекции. Отмечай неопределённость.\nКонтекст:\n" + "\n".join(self.note_parts)[-12000:] + "\nВопрос: " + question)
 
-    # Note handling
-    #добавление batch в note_parts -> возвращение необработанного остатка
     async def _append_batch_to_note(
         self, batch: list[NormaliseResult]
     ) -> list[NormaliseResult]:
@@ -380,7 +332,6 @@ class Orchestrator:
             if isinstance(item.raw_text, str) and item.raw_text.strip()
         ]
         if not text_parts:
-            # No text to note locally; do not retry these items forever.
             return []
 
         new_part = "\n".join(text_parts)
@@ -388,7 +339,6 @@ class Orchestrator:
             logger.debug("Пропущен повторный фрагмент конспекта")
             return []
 
-        # No await between this check and append, so finalize() cannot interleave here.
         if self._stop_event.is_set():
             return batch
         self.note_parts.append(new_part)
@@ -396,9 +346,6 @@ class Orchestrator:
         logger.debug("Добавлен фрагмент конспекта: %d символов", len(new_part))
         return []
 
-    #ПОКА НИГДЕ НЕ ИСПОЛЬЗУЕТСЯ, НО БУДЕТ В _append_batch_to_note
-    #проверка на грамотно построенный json, все гуд -> возвращаем original_batch, иначе -> None
-    #Пока что без эльэльэм
     def _parse_batch_response(
         self, response: Any, original_batch: list[NormaliseResult]
     ) -> str | None:
@@ -428,7 +375,6 @@ class Orchestrator:
             for part in self.note_parts[-3:]
         )
 
-    # Continue, cancel, reset
     async def continue_conspecting(self) -> None:
         if self.state != AppState.ANSWERING:
             raise RuntimeError("Продолжить можно только после готового ответа")
@@ -460,6 +406,7 @@ class Orchestrator:
             self.pending.clear()
             self.leftover.clear()
         self.note_parts.clear()
+        self.slides.clear()
         self.qa_pairs.clear()
         self.current_question = None
         self.current_answer = None
@@ -484,20 +431,19 @@ class Orchestrator:
         self.pending.clear()
         self.leftover.clear()
         self.note_parts.clear()
+        self.slides.clear()
         self.qa_pairs.clear()
         self.current_question = None
         self.current_answer = None
         if self.state != AppState.IDLE:
             self._set_state(AppState.IDLE)
 
-    # Finalization
     async def finalize(self) -> str:
         if self.state in {AppState.IDLE, AppState.DONE, AppState.FINALIZING}:
             raise RuntimeError(f"Нельзя завершить лекцию из состояния {self.state.name}")
         if self._processing_task is asyncio.current_task():
             raise RuntimeError("Нельзя вызвать finalize() из задачи обработки")
 
-        # Stop accepting input atomically with respect to ingest().
         async with self._pending_lock:
             self._accepting_input = False
             self._stop_event.set()
@@ -516,7 +462,6 @@ class Orchestrator:
 
         try:
             self._set_state(AppState.FINALIZING)
-            # Last-resort fallback ensures queued raw speech is not silently lost.
             text_parts = [
                 item.raw_text.strip()
                 for item in remaining
@@ -538,3 +483,6 @@ class Orchestrator:
         except Exception:
             logger.exception("Ошибка финализации")
             raise
+
+    async def _build_markdown(self):
+        return "\n\n".join(self.note_parts)

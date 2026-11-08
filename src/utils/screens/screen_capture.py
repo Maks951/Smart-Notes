@@ -32,7 +32,7 @@ class ScreenCapture:
         Это уменьшает размер файла в разы и предотвращает ошибку 10060.
         """
         # Скриншоты mss идут в RGBA/BGRA. Переводим в стандартный RGB для JPEG
-        img = Image.fromarray(np_array, "RGBA").convert("RGB")
+        img = Image.fromarray(np_array[:, :, [2, 1, 0]], "RGB").convert("RGB")
 
         # Если разрешение экрана огромное (например, 2K/4K), можно пропорционально сжать его в 1.5 раза
         if img.width > 1920:
