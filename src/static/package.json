@@ -1,16 +1,24 @@
 {
   "name": "smart-notes",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "",
   "main": "main.js",
   "scripts": {
-    "start": "electron ."
+    "start": "electron .",
+    "test": "node ../../tests/frontend.cjs",
+    "vendor": "node ../../scripts/vendor-assets.cjs"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "type": "commonjs",
   "devDependencies": {
-    "electron": "^44.7.0"
+    "electron": "^44.7.0",
+    "jsdom": "26.1.0"
+  },
+  "dependencies": {
+    "dompurify": "3.4.17",
+    "katex": "0.19.1",
+    "marked": "18.1.3"
   }
 }

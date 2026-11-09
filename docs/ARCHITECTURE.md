@@ -1,41 +1,24 @@
-# Localhost architecture and changes
+# Архитектура v2
 
-Electron renderer -> same-origin HTTP/WebSocket -> FastAPI Session -> Orchestrator / ConspectStorage / LLMClient.
-SystemAudioCapture thread -> STTEngine thread -> loop.call_soon_threadsafe -> input queue -> Orchestrator.
-ScreenCapture lives on one dedicated executor thread; VisionProcessor shares the same LLMClient.
-FactChecker receives LLMClient by injection; optional self-review is controlled by REVIEW_CONSPECT.
+Electron renderer получает интерфейс с локального FastAPI. WebSocket передаёт состояние, черновой текст, оформленные блоки, ответы и слайды.
 
-## Confirmed problems in supplied feature archive
+## Речь и заметки
 
-1. requirements.txt was prose, src/main.py, ConspectStorage and app.js were empty.
-2. server.py imported missing config and flat modules; imported State/NormalizeResult while actual module defined AppState/NormaliseResult.
-3. Server called nonexistent finalize_data and incompatible constructors/start methods.
-4. Orchestrator.finalize referenced missing _build_markdown; answer generation was a stub.
-5. Frontend embedded demo data and only saved through Electron IPC; no REST/WebSocket integration.
-6. Three independent LLM paths, token acquisition at import time, hardcoded credentials and disabled TLS validation.
-7. Static paths depended on cwd; no unified lifecycle or installation guide.
-8. Audio callbacks came from another thread, where asyncio.create_task cannot safely create event-loop work.
+SystemAudioCapture -> STTEngine -> потокобезопасная очередь -> ingest_text -> немедленное обновление черновика.
+Периодическая задача Orchestrator собирает новую речь и незавершённый хвост, обращается к LLMClient с промптом из promt.py, проверяет JSON-контракт и добавляет нормализованные реплики. Вопросительные реплики поступают в отдельные задачи ответа. Они не меняют состояние записи.
+Другая периодическая задача оформляет только новые завершённые блоки. Исходные записи сохраняются отдельно. Ручные заметки добавляются в ту же очередь с пометкой manual; автогенерацию ответа они не включают.
 
-## Implemented
+## Слайды
 
-- Proper src package imports and root-relative paths.
-- Central async HTTP client with token expiry handling (seconds/milliseconds), one refresh lock, one request semaphore, bounded 401/429 retry, explicit transport errors.
-- Provider file cleanup via documented POST /files/{id}/delete in finally; TLS verification stays enabled.
-- Secrets moved to environment, exposed files removed from delivery.
-- REST/WebSocket session orchestration with command lock, input drain before finalize, cancel and continue.
-- Speech source text is retained, final summaries use LLM, generation failure falls back to source explicitly.
-- Real UI calls replacing demo; persistence on restart, folder selection through limited Electron bridge.
-- UUID filenames, traversal/symlink protection, atomic writes, duplicate titles do not overwrite files.
-- Local origin/host checks, CSP, sandboxed Electron, HTML escaped/rendered as text.
-- Launcher starts Uvicorn, polls /health, opens Electron, cleans up owned children; diagnostics and smoke script.
-- SQLite standalone utility no longer deletes prior transcripts at startup. Run separately with python -m src.utils.audio.main.
+Electron main -> desktopCapturer.getSources(types=['window']) -> проверка источника и исключение собственного окна -> локальный предпросмотр -> после старта кадры выбранного окна -> /api/slide -> SlideTracker -> VisionProcessor -> единый LLMClient.
+Стабильность оценивается по нескольким кадрам. Сравнение выполняется со всеми уже известными изображениями сессии. Даже ошибка описания запоминается, чтобы одинаковый кадр не вызывал бесконечные повторы. Повтор ошибки — явная кнопка и проверка, что выбран тот же слайд.
 
-## Remaining limits
+## Сохранение
 
-Single local user, in-memory active session, no crash recovery, no durable jobs, no bounded long-session queues, no authentication against other local processes. Basic question punctuation heuristic, text Markdown viewer, no cross-chunk summary merge, optional review limited to short inputs. build.spec remains an unused placeholder; this is a source launch, not a packaged installer.
+Остановить захват, принять хвост STT, дождаться уже принятого слайда -> записать source.md и первоначальный full.md -> завершить нормализацию/оформление -> ровно одна проверка основного текста по исходнику -> предложить название/категорию -> записать full.md -> создать short.md и super.md -> записать состояния.
+Ошибки сокращения не удаляют другие варианты. GET просмотра читает диск и никогда не вызывает провайдера. POST variants создаёт только отсутствующие файлы.
 
-## Provider references checked 2026-11-08
+## Границы
 
-- https://developers.sber.ru/docs/ru/gigachat/api/reference/rest/gigachat-api
-- https://developers.sber.ru/docs/ru/gigachat/guides/working-with-files
-- https://pypi.org/project/pysysaudio/0.1.3/
+Один локальный пользователь, один Uvicorn worker, одна активная сессия. LLMClient сохраняет общий последовательный доступ к GigaChat, OAuth-кэш и TLS. UI и фоновые задачи могут работать одновременно, но запросы к модели сериализуются.
+Сессию нельзя считать устойчивой к аварии процесса до сохранения. Сравнение редакторского текста с источником моделью не является независимой проверкой внешних фактов.

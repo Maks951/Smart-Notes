@@ -31,7 +31,7 @@ def main():
         missing=[n for n in ['numpy','faster_whisper','pysysaudio'] if importlib.util.find_spec(n) is None]
         if missing: raise SystemExit('Install requirements-capture.txt: '+', '.join(missing))
     if os.getenv('CAPTURE_SCREEN','false').lower()=='true':
-        missing=[n for n in ['mss','PIL','numpy'] if importlib.util.find_spec(n) is None]
+        missing=[n for n in ['PIL','numpy'] if importlib.util.find_spec(n) is None]
         if missing: raise SystemExit('Install requirements-capture.txt: '+', '.join(missing))
     electron=ROOT/'src/static/node_modules/electron/dist'/('electron.exe' if os.name=='nt' else 'Electron.app/Contents/MacOS/Electron' if sys.platform=='darwin' else 'electron')
     if not args.web and not electron.is_file():

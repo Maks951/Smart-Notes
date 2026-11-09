@@ -87,13 +87,13 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
             async def chat(self,prompt):return 'answer'
         self.o=Orchestrator(AI());self.o.start()
     async def asyncTearDown(self):await self.o.cancel()
-    async def test_question_pause_continue(self):
-        await self.o.ingest(NormaliseResult({'is_question':True},'Why?'));await self.o.process_now()
-        self.assertEqual(self.o.state,AppState.ANSWERING)
+    async def test_question_does_not_pause(self):
+        await self.o.ingest(NormaliseResult({'is_question':True},'Why?'))
+        await asyncio.sleep(0)
+        self.assertEqual(self.o.state,AppState.CONSPECTING)
         await self.o.ingest(NormaliseResult({},'Later speech'))
-        self.assertFalse(self.o.note_parts)
-        await self.o.continue_conspecting()
         self.assertIn('Later speech',self.o.note_parts)
+        self.assertEqual(len(self.o.qa_pairs),1)
     async def test_finalize_preserves_pending(self):
         await self.o.ingest(NormaliseResult({},'Tail of lecture'))
         self.assertIn('Tail of lecture',await self.o.finalize())

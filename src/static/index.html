@@ -1,870 +1,96 @@
 <!DOCTYPE html>
 <html lang="ru">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Smart-Notes</title>
-
-<style>
-:root {
-  --bg: #101116;
-  --sidebar: #171820;
-  --panel: #1b1d27;
-  --panel2: #222430;
-  --border: #303241;
-  --text: #f0f0f6;
-  --muted: #9294a7;
-  --accent: #9681ff;
-  --accent-bg: #302b4a;
-  --green: #75d8ad;
-  --red: #ff858d;
-}
-
-* { box-sizing: border-box; }
-
-body {
-  margin: 0;
-  height: 100vh;
-  min-width: 760px;
-  overflow: hidden;
-  display: flex;
-  background: var(--bg);
-  color: var(--text);
-  font: 13px "Segoe UI", Arial, sans-serif;
-}
-
-button, input, textarea { font: inherit; }
-button { cursor: pointer; color: inherit; }
-button:disabled { opacity: .4; cursor: not-allowed; }
-
-.sidebar {
-  width: 32%;
-  min-width: 245px;
-  max-width: 360px;
-  display: flex;
-  flex-direction: column;
-  background: var(--sidebar);
-  border-right: 1px solid var(--border);
-  padding: 22px 16px 14px;
-  flex-shrink: 0;
-  transition: opacity .2s;
-}
-
-.sidebar.locked {
-  opacity: .45;
-}
-
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 11px;
-  padding: 2px 5px 23px;
-  border-bottom: 1px solid var(--border);
-}
-
-.brand-icon {
-  display: grid;
-  place-items: center;
-  width: 37px;
-  height: 37px;
-  border-radius: 11px;
-  background: linear-gradient(135deg, #ad9cff, #6652d6);
-  font-size: 20px;
-  font-weight: 700;
-}
-
-.brand-name { font-size: 16px; font-weight: 700; }
-.brand-caption { margin-top: 4px; color: var(--muted); font-size: 11px; }
-
-.section-label {
-  color: var(--muted);
-  font-size: 10px;
-  letter-spacing: 1.5px;
-  font-weight: 700;
-  margin: 23px 5px 10px;
-}
-
-.folder-box {
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 13px;
-}
-
-.folder-title { font-weight: 600; margin-bottom: 7px; }
-.folder-path {
-  color: var(--muted);
-  font-size: 11px;
-  overflow-wrap: anywhere;
-  margin-bottom: 12px;
-}
-
-.btn {
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 10px 12px;
-  background: var(--panel2);
-  transition: background .15s, border-color .15s;
-}
-
-.btn:hover:not(:disabled) {
-  background: #303244;
-  border-color: #55536f;
-}
-
-.btn-primary {
-  background: #7966e5;
-  border-color: #9180fa;
-  color: white;
-}
-
-.btn-primary:hover:not(:disabled) { background: #8c79f4; }
-
-.btn-danger {
-  background: #48262e;
-  border-color: #78404b;
-  color: #ffb1b6;
-}
-
-.btn-small { padding: 7px 10px; font-size: 11px; }
-
-.folder-actions { display: flex; gap: 7px; }
-.folder-actions button { flex: 1; }
-
-.library-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.count {
-  color: var(--muted);
-  font-size: 11px;
-}
-
-.library {
-  flex: 1;
-  overflow-y: auto;
-  min-height: 0;
-  padding-right: 3px;
-}
-
-.topic {
-  color: var(--muted);
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 1px;
-  margin: 17px 4px 8px;
-}
-
-.note-item {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 11px 9px;
-  margin-bottom: 4px;
-  border: 1px solid transparent;
-  border-radius: 9px;
-  cursor: pointer;
-}
-
-.note-item:hover { background: var(--panel); }
-
-.note-item.selected {
-  background: var(--accent-bg);
-  border-color: #4a426b;
-}
-
-.note-icon {
-  width: 34px;
-  height: 38px;
-  display: grid;
-  place-items: center;
-  background: #292b39;
-  border-radius: 7px;
-  color: var(--accent);
-  font-size: 10px;
-  font-weight: 700;
-  flex-shrink: 0;
-}
-
-.note-name {
-  font-size: 12px;
-  font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.note-meta { margin-top: 5px; font-size: 10px; color: var(--muted); }
-
-.empty-library {
-  text-align: center;
-  padding: 25px 12px;
-  color: var(--muted);
-  line-height: 1.7;
-}
-
-.sidebar-footer {
-  border-top: 1px solid var(--border);
-  padding-top: 12px;
-  color: var(--muted);
-  font-size: 10px;
-  display: flex;
-  justify-content: space-between;
-}
-
-.workspace {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-.topbar {
-  height: 60px;
-  flex-shrink: 0;
-  border-bottom: 1px solid var(--border);
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 0 25px;
-}
-
-.breadcrumb { color: var(--muted); }
-.breadcrumb strong { color: var(--text); font-weight: 600; }
-
-.status {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  color: var(--muted);
-  font-size: 11px;
-}
-
-.status-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--green);
-}
-
-.screen {
-  display: none;
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-}
-
-.screen.active { display: flex; flex-direction: column; }
-
-.home {
-  padding: 34px;
-}
-
-.eyebrow {
-  color: var(--accent);
-  letter-spacing: 2px;
-  font-size: 10px;
-  font-weight: 700;
-}
-
-h1 {
-  font-size: clamp(23px, 3vw, 34px);
-  letter-spacing: -1px;
-  margin: 12px 0;
-}
-
-h2 { font-size: 15px; margin: 0; }
-p { line-height: 1.7; }
-
-.muted { color: var(--muted); }
-.home-intro { max-width: 620px; color: var(--muted); }
-
-.instruction-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 13px;
-  margin-top: 25px;
-}
-
-.instruction {
-  border: 1px solid var(--border);
-  border-radius: 11px;
-  padding: 18px;
-  background: var(--panel);
-}
-
-.instruction-icon {
-  font-size: 20px;
-  margin-bottom: 13px;
-}
-
-.instruction h3 { font-size: 12px; margin: 0 0 7px; }
-.instruction p { color: var(--muted); font-size: 11px; margin: 0; }
-
-.permission-box {
-  margin-top: 20px;
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
-  padding: 15px;
-  border: 1px solid #46405f;
-  background: #211f30;
-  border-radius: 10px;
-}
-
-.permission-box p { margin: 5px 0 0; color: var(--muted); font-size: 11px; }
-
-.home-actions {
-  display: flex;
-  justify-content: flex-end;
-  margin-top: 22px;
-}
-
-.record-screen { padding: 20px; gap: 14px; }
-
-.record-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 12px;
-  flex-shrink: 0;
-}
-
-.record-title { font-size: 16px; font-weight: 700; }
-
-.record-indicator {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  color: var(--red);
-  font-size: 11px;
-}
-
-.record-dot {
-  width: 7px;
-  height: 7px;
-  background: var(--red);
-  border-radius: 50%;
-  animation: pulse 1.5s infinite;
-}
-
-@keyframes pulse { 50% { opacity: .3; } }
-
-.record-grid {
-  flex: 1;
-  min-height: 0;
-  display: grid;
-  grid-template-columns: minmax(0, 1.1fr) minmax(0, .9fr);
-  gap: 14px;
-}
-
-.pane {
-  min-width: 0;
-  min-height: 0;
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  background: var(--panel);
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.pane-heading {
-  padding: 15px;
-  border-bottom: 1px solid var(--border);
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
-
-.pane-heading h2 { font-size: 12px; }
-
-.pane-body {
-  overflow-y: auto;
-  min-height: 0;
-  padding: 16px;
-  flex: 1;
-}
-
-.live-note {
-  line-height: 1.8;
-  font-size: 12px;
-  white-space: pre-wrap;
-}
-
-.live-note h3 { font-size: 14px; }
-
-.slide-ref {
-  display: inline-block;
-  color: #c1b4ff;
-  background: #302a49;
-  border-radius: 5px;
-  padding: 3px 7px;
-  font-size: 10px;
-}
-
-.right-stack {
-  display: grid;
-  grid-template-rows: minmax(0, 1.05fr) minmax(0, .95fr);
-  gap: 14px;
-  min-height: 0;
-}
-
-.slide-strip {
-  display: flex;
-  gap: 10px;
-  overflow-x: auto;
-  padding: 13px;
-  min-height: 0;
-}
-
-.slide-card {
-  min-width: 145px;
-  width: 145px;
-  flex-shrink: 0;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 10px;
-  background: #20212c;
-}
-
-.slide-preview {
-  height: 72px;
-  background: linear-gradient(135deg, #34304d, #232530);
-  border-radius: 5px;
-  display: grid;
-  place-items: center;
-  color: #bcb0ff;
-  font-size: 18px;
-  margin-bottom: 10px;
-}
-
-.slide-card strong { font-size: 11px; }
-.slide-card p { font-size: 10px; color: var(--muted); margin-bottom: 0; }
-
-.question-box {
-  margin: 14px;
-  padding: 14px;
-  background: #272338;
-  border: 1px solid #4c416a;
-  border-radius: 9px;
-}
-
-.question-box h3 { font-size: 12px; margin: 0 0 8px; }
-.question-box p { color: #c9c4dc; font-size: 11px; }
-
-.question-placeholder {
-  display: grid;
-  place-items: center;
-  text-align: center;
-  flex: 1;
-  padding: 20px;
-  color: var(--muted);
-  line-height: 1.8;
-}
-
-.record-controls {
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  border-top: 1px solid var(--border);
-  padding-top: 13px;
-}
-
-.control-left, .control-right { display: flex; gap: 8px; }
-
-.view-screen { padding: 27px; }
-
-.view-toolbar {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 24px;
-}
-
-.view-toolbar-left, .view-toolbar-right {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.mode-select {
-  background: var(--panel2);
-  color: var(--text);
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  padding: 8px;
-}
-
-.document {
-  max-width: 760px;
-  width: 100%;
-  margin: 0 auto;
-  padding-bottom: 30px;
-}
-
-.document h1 { font-size: 28px; }
-.document h2 { margin-top: 28px; font-size: 17px; }
-.document p, .document li { color: #c4c5d1; line-height: 1.9; }
-.document .slide-ref { margin: 6px 0; }
-
-.doc-callout {
-  background: var(--panel);
-  border-left: 3px solid var(--accent);
-  padding: 13px 16px;
-  margin: 18px 0;
-  border-radius: 0 8px 8px 0;
-}
-
-.empty-state {
-  margin: auto;
-  max-width: 350px;
-  padding: 30px;
-  text-align: center;
-}
-
-.empty-state .big-icon { font-size: 40px; margin-bottom: 15px; }
-.empty-state p { color: var(--muted); line-height: 1.8; }
-
-.overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 10;
-  display: none;
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
-  background: #07080dcc;
-  backdrop-filter: blur(5px);
-}
-
-.overlay.open { display: flex; }
-
-.modal {
-  width: 100%;
-  max-width: 420px;
-  padding: 25px;
-  background: #1b1d27;
-  border: 1px solid #3a3c4c;
-  border-radius: 15px;
-  box-shadow: 0 25px 100px #0008;
-}
-
-.modal h2 { font-size: 18px; margin-bottom: 10px; }
-.modal p { color: var(--muted); font-size: 12px; }
-.modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 22px; }
-
-#toast {
-  position: fixed;
-  z-index: 20;
-  bottom: 22px;
-  right: 22px;
-  background: #292b39;
-  border: 1px solid #484b60;
-  border-radius: 9px;
-  padding: 13px 18px;
-  display: none;
-  max-width: 360px;
-  box-shadow: 0 10px 30px #0005;
-}
-
-#toast.show { display: block; }
-
-@media (max-width: 1050px) {
-  .sidebar { width: 250px; }
-  .home { padding: 23px; }
-  .record-screen { padding: 12px; }
-  .record-grid { grid-template-columns: minmax(0, 1fr) minmax(0, .85fr); }
-  .card-hide-small { display: none; }
-}
-
-@media (max-height: 650px) {
-  .instruction-grid { margin-top: 12px; }
-  .home { padding-top: 18px; }
-  .welcome-spacer { display: none; }
-}
-</style>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Smart Notes</title>
+<link rel="stylesheet" href="/static/vendor/katex.min.css">
+<link rel="stylesheet" href="/static/style.css">
+<script defer src="/static/vendor/marked.umd.js"></script>
+<script defer src="/static/vendor/purify.min.js"></script>
+<script defer src="/static/vendor/katex.min.js"></script>
+<script defer src="/static/markdown.js"></script>
+<script defer src="/static/app.js"></script>
 </head>
-
 <body>
-
-<aside class="sidebar" id="sidebar">
-  <div class="brand">
-    <div class="brand-icon">L</div>
-    <div>
-      <div class="brand-name">Smart-Notes</div>
-      <div class="brand-caption">Умное конспектирование</div>
-    </div>
-  </div>
-
+<aside class="sidebar">
+  <div class="brand"><div class="brand-icon">SN</div><div><strong>Smart Notes</strong><small>Твоя учёба · без лишнего</small></div></div>
   <div class="section-label">ХРАНИЛИЩЕ</div>
-
-  <div class="folder-box">
-    <div class="folder-title">Папка конспектов</div>
-    <div class="folder-path" id="folder-path">Папка не выбрана</div>
-    <div class="folder-actions">
-      <button class="btn btn-small btn-primary" id="choose-folder">Выбрать папку</button>
-      <button class="btn btn-small" id="change-folder" hidden>Изменить</button>
-    </div>
-  </div>
-
-  <div class="library-header">
-    <div class="section-label">МОИ КОНСПЕКТЫ</div>
-    <span class="count" id="note-count">0</span>
-  </div>
-
-  <div class="library" id="library">
-    <div class="empty-library">
-      <div style="font-size:28px;margin-bottom:8px">▤</div>
-      Здесь пока нет конспектов.<br>
-      Сохрани первую лекцию,<br>и она появится здесь.
-    </div>
-  </div>
-
-  <div class="sidebar-footer">
-    <span>Smart-Notes</span>
-    <span>Прототип v0.1</span>
-  </div>
+  <div class="folder-box"><strong>Папка конспектов</strong><div id="folder-path" class="muted path">Подключение…</div><button id="choose-folder" class="btn small">Выбрать папку</button></div>
+  <div class="library-header"><span class="section-label">МОИ КОНСПЕКТЫ</span><span id="note-count" class="muted">0</span></div>
+  <div class="library" id="library"></div>
+  <div class="sidebar-footer"><span>Smart Notes · v2</span><span id="provider-label"></span></div>
 </aside>
-
 <main class="workspace">
-  <header class="topbar">
-    <div class="breadcrumb" id="breadcrumb">
-      Smart-Notes <span> / </span> <strong>Главная</strong>
-    </div>
-    <div class="status">
-      <span class="status-dot" id="status-dot"></span>
-      <span id="status-text">Готово к работе</span>
-    </div>
-  </header>
-
-  <!-- ГЛАВНЫЙ ЭКРАН -->
+  <header class="topbar"><div id="breadcrumb">Smart Notes <span class="muted">/ Главная</span></div><span id="status-text" role="status">Подключение…</span></header>
   <section class="screen active home" id="home-screen">
-    <div class="eyebrow">ТВОЯ УЧЁБА · БЕЗ ЛИШНЕГО</div>
-    <h1>Превращай лекции<br>в понятные конспекты.</h1>
-    <p class="home-intro">
-      Приложение поможет организовать материал лекции,
-      выделить основные мысли, описать слайды и собрать
-      вопросы с ответами в одном документе.
-    </p>
-
+    <div class="eyebrow">СЛУШАЙ. ПОНИМАЙ. СОХРАНЯЙ.</div><h1>Лекция становится<br>понятным конспектом.</h1>
+    <p class="intro">Записывай речь, добавляй свои заметки и просматривай слайды. Готовые конспекты будут ждать тебя в категориях слева.</p>
     <div class="instruction-grid">
-      <article class="instruction">
-        <div class="instruction-icon">🎙</div>
-        <h3>01. Запись лекции</h3>
-        <p>Подготовь источник системного звука и начни конспектирование.</p>
-      </article>
-      <article class="instruction">
-        <div class="instruction-icon">✎</div>
-        <h3>02. Конспект</h3>
-        <p>Основные мысли располагаются последовательно и связываются со слайдами.</p>
-      </article>
-      <article class="instruction">
-        <div class="instruction-icon">▧</div>
-        <h3>03. Слайды</h3>
-        <p>Просматривай описания слайдов в отдельной панели.</p>
-      </article>
-      <article class="instruction">
-        <div class="instruction-icon">◎</div>
-        <h3>04. Вопросы и ответы</h3>
-        <p>Отмечай важные вопросы и связанные с ними ответы.</p>
-      </article>
+      <article><span>01</span><h2>Запись без пауз</h2><p>Ответы на вопросы готовятся, пока лекция продолжается.</p></article>
+      <article><span>02</span><h2>Текст сразу</h2><p>Новая речь видна сразу, оформление появляется по мере обработки.</p></article>
+      <article><span>03</span><h2>Нужное окно</h2><p>Выбери окно презентации и проверь его перед началом.</p></article>
+      <article><span>04</span><h2>Три варианта</h2><p>Полный, сжатый и суперсжатый конспекты сохраняются вместе.</p></article>
     </div>
-
-    <div class="permission-box">
-      <div style="font-size:20px">ⓘ</div>
-      <div>
-        <strong>Перед началом</strong>
-        <p>Выбери папку для конспектов. Проверь источник звука. Расшифровка и выбранные снимки экрана отправляются провайдеру ИИ.</p>
-      </div>
-    </div>
-
-    <div class="home-actions">
-      <button class="btn btn-primary" id="start-button">Начать конспектирование →</button>
-    </div>
+    <div class="home-actions"><button class="btn primary" id="start-button" disabled>Начать конспектирование →</button></div>
   </section>
-
-  <!-- ЭКРАН ЗАПИСИ -->
   <section class="screen record-screen" id="record-screen">
-    <div class="record-header">
-      <div>
-        <div class="record-title">Текущая лекция</div>
-        <div class="muted" style="font-size:11px;margin-top:5px" id="record-subtitle">Подключение…</div>
-      </div>
-      <div class="record-indicator">
-        <span class="record-dot"></span>
-        <span id="record-status">Ожидание начала</span>
-      </div>
-    </div>
-
+    <div class="record-header"><div><h1>Текущая лекция</h1><span id="record-subtitle" class="muted"></span></div><span id="record-status" class="badge">Запись</span></div>
+    <div id="save-progress" class="notice" hidden role="status"></div>
     <div class="record-grid">
-      <section class="pane">
-        <div class="pane-heading">
-          <h2>✎ Конспект лекции</h2>
-          <span class="muted" style="font-size:10px">В реальном времени</span>
-        </div>
-        <div style="padding:10px"><textarea id="transcript" placeholder="Вставьте фрагмент расшифровки" style="width:100%"></textarea><button class="btn btn-small" id="send-text">Добавить текст</button></div><div class="pane-body live-note" style="white-space:pre-wrap" id="live-note">
-          <div class="muted">Ожидание начала обработки лекции…</div>
-        </div>
+      <section class="pane note-pane">
+        <div class="pane-heading"><h2>Конспект лекции</h2><span class="muted small-text">Обновляется автоматически</span></div>
+        <div class="pane-body" id="live-note" tabindex="0"></div>
+        <button id="jump-latest" class="jump-button" hidden>К новым фрагментам ↓</button>
+        <details id="manual-panel" class="manual-panel"><summary>＋ Добавить свою заметку</summary>
+          <label class="sr-only" for="transcript">Моя заметка</label><textarea id="transcript" maxlength="20000" rows="3" placeholder="Определение, мысль или то, что стоит запомнить…"></textarea>
+          <div class="manual-actions"><span id="manual-status" class="muted small-text">Ctrl + Enter — добавить</span><button class="btn small primary" id="send-text">Добавить</button></div>
+        </details>
       </section>
-
       <div class="right-stack">
         <section class="pane">
-          <div class="pane-heading">
-            <h2>▧ Описание слайдов</h2>
-            <span class="count" id="slide-count">0 слайдов</span>
-          </div>
-          <div class="slide-strip" id="slide-strip">
-            <div class="question-placeholder" style="min-width:100%">
-              <div>
-                <div style="font-size:26px">▧</div>
-                Здесь будут появляться<br>описания слайдов
-              </div>
-            </div>
-          </div>
+          <div class="pane-heading"><h2>Слайды</h2><button class="btn small" id="open-source">Источник</button></div>
+          <div class="source-status muted" id="source-status">Захват слайдов выключен</div>
+          <div class="slide-navigation"><button class="btn small" id="slide-prev" aria-label="Предыдущий слайд">←</button><select id="slide-select" aria-label="Выбор слайда"></select><button class="btn small" id="slide-next" aria-label="Следующий слайд">→</button></div>
+          <div class="pane-body markdown" id="slide-content" tabindex="0"><p class="empty">Здесь появится описание выбранного слайда.</p></div>
+          <div class="pane-footer"><span id="slide-count" class="muted">0 слайдов</span><button class="btn small" id="retry-slide" hidden>Повторить описание</button></div>
         </section>
-
         <section class="pane">
-          <div class="pane-heading">
-            <h2>◎ Вопросы и ответы</h2>
-            <span class="count" id="question-count">0 вопросов</span>
-          </div>
-          <div class="question-placeholder" id="question-area">
-            <div>
-              <div style="font-size:26px">◎</div>
-              <strong>Место для вопросов</strong>
-              <div style="font-size:11px;margin-top:7px">
-                Обнаруженные вопросы будут<br>показаны в этом разделе.
-              </div>
-            </div>
-          </div>
+          <div class="pane-heading"><h2>Вопросы и ответы</h2><span id="question-count" class="muted">0</span></div>
+          <div class="pane-body" id="question-area" tabindex="0"><p class="empty">Вопросы из речи преподавателя появятся здесь.</p></div>
         </section>
       </div>
     </div>
-
-    <div class="record-controls">
-      <div class="control-left">
-        <span class="muted" style="align-self:center;font-size:11px" id="elapsed">Ожидание начала</span>
-      </div>
-      <div class="control-right">
-        <button class="btn btn-danger" id="cancel-button">Отменить конспект</button>
-        <button class="btn btn-primary" id="save-button">Сохранить конспект</button>
-      </div>
-    </div>
+    <div class="record-controls"><span id="elapsed" class="muted">Ручные заметки доступны во время записи</span><div><button class="btn danger" id="cancel-button">Отменить</button><button class="btn primary" id="save-button">Сохранить конспект</button></div></div>
   </section>
-
-  <!-- ПРОСМОТР СОХРАНЁННОГО КОНСПЕКТА -->
   <section class="screen view-screen" id="view-screen">
-    <div class="view-toolbar">
-      <div class="view-toolbar-left">
-        <button class="btn btn-small" id="back-button">← Назад</button>
-        <span class="muted" style="font-size:11px">Просмотр конспекта</span>
-      </div>
-      <div class="view-toolbar-right">
-        <select class="mode-select" id="view-mode" aria-label="Режим просмотра">
-          <option value="full">Полный</option>
-          <option value="short">Сжатый</option>
-          <option value="super">Суперсжатый</option>
-        </select>
-        <button class="btn btn-small" id="close-note">✕</button>
-      </div>
-    </div>
-    <article class="document" id="document-content"></article>
+    <div class="view-toolbar"><button class="btn small" id="back-button">← К библиотеке</button><div><button id="edit-labels" class="btn small">Название и категория</button><select id="view-mode" aria-label="Вариант конспекта"><option value="full">Полный</option><option value="short">Сжатый</option><option value="super">Суперсжатый</option></select></div></div>
+    <div id="variant-status" class="notice" hidden></div><button id="build-variants" class="btn" hidden>Подготовить недостающие варианты</button>
+    <article id="document-content" class="document markdown"></article>
   </section>
 </main>
-
-<!-- МОДАЛЬНОЕ ОКНО СОГЛАСИЯ -->
-<div class="overlay" id="consent-modal">
-  <div class="modal">
-  <div style="display:flex;align-items:center;gap:12px;margin-bottom:20px">
-    <div style="
-      width:46px;height:46px;border-radius:12px;
-      display:grid;place-items:center;
-      background:#302b4a;font-size:23px">
-      🎙
-    </div>
-    <div>
-      <h2 style="margin:0 0 5px">Новая лекция</h2>
-      <div style="color:#9294a7;font-size:11px">
-        Подготовка к конспектированию
-      </div>
-    </div>
-  </div>
-
-  <div class="folder-box" style="margin-bottom:14px">
-    <div style="display:flex;gap:10px;align-items:center">
-      <div style="font-size:22px">📁</div>
-      <div style="min-width:0;flex:1">
-        <div style="font-weight:600;margin-bottom:5px">
-          Папка сохранения
-        </div>
-        <div id="modal-folder-path"
-          style="color:#9294a7;font-size:11px;overflow-wrap:anywhere">
-          Папка не выбрана
-        </div>
-      </div>
-      <button class="btn btn-small" id="modal-choose-folder">
-        Выбрать
-      </button>
-    </div>
-  </div>
-
-  <div class="folder-box" style="margin-bottom:14px">
-    <div style="display:flex;gap:10px;align-items:flex-start">
-      <div style="font-size:21px">🔊</div>
-      <div>
-        <strong>Системный звук</strong>
-        <p style="margin:6px 0 0">
-          Для записи лекции понадобится настроить захват
-          системного звука. Захват включается настройкой CAPTURE_MODE=system (Windows).
-        </p>
-      </div>
-    </div>
-  </div>
-
-  <div class="folder-box">
-    <div style="display:flex;gap:10px;align-items:flex-start">
-      <div style="font-size:21px">🖥</div>
-      <div>
-        <strong>Материалы лекции</strong>
-        <p style="margin:6px 0 0">
-          Если включён захват экрана, снимки основного монитора отправляются в GigaChat. Уберите с экрана личные данные.
-        </p>
-      </div>
-    </div>
-  </div>
-
-  <div class="modal-actions">
-    <button class="btn" id="consent-cancel">Назад</button>
-    <button class="btn btn-primary" id="consent-accept">
-      Начать →
-    </button>
-  </div>
-</div>
-</div>
-
-<!-- НАЗВАНИЕ КОНСПЕКТА -->
-<div class="overlay" id="save-modal">
-  <div class="modal">
-    <h2>Сохранить конспект</h2>
-    <p>Укажи название, под которым конспект будет отображаться в библиотеке.</p>
-    <input id="note-title" placeholder="Например: Введение в психологию"
-      style="width:100%;padding:12px;background:#111219;color:white;border:1px solid #3a3c4c;border-radius:8px;outline:none">
-    <div class="modal-actions">
-      <button class="btn" id="save-cancel">Назад</button>
-      <button class="btn btn-primary" id="save-confirm">Сохранить</button>
-    </div>
-  </div>
-</div>
-
-<div id="toast"></div>
-
-<script src="/static/app.js"></script>
+<dialog id="consent-modal" class="modal">
+  <h2>Новая лекция</h2><p class="muted">Выбери источники. Свои заметки можно добавлять в любой момент.</p>
+  <label class="check-row"><input id="capture-audio" type="checkbox"> Записывать системный звук</label><p id="audio-hint" class="muted small-text"></p>
+  <label class="check-row"><input id="capture-screen" type="checkbox"> Обрабатывать слайды из выбранного окна</label>
+  <div class="source-choice"><span id="chosen-source" class="muted">Окно не выбрано</span><button class="btn small" id="choose-source">Выбрать окно</button></div>
+  <p class="privacy-note">При включённом ИИ текст лекции, ваши заметки и выбранные снимки отправляются в GigaChat. Предпросмотр окна остаётся на компьютере.</p>
+  <div class="modal-actions"><button class="btn" id="consent-cancel">Назад</button><button class="btn primary" id="consent-accept">Начать →</button></div>
+</dialog>
+<dialog id="source-modal" class="modal source-modal">
+  <div class="modal-heading"><h2>Окно лекции</h2><button class="btn small" id="refresh-sources">Обновить список</button></div>
+  <p class="muted">Выбери PowerPoint, PDF или окно с видео. Smart Notes исключён из списка.</p>
+  <label for="source-select" class="sr-only">Доступные окна</label><select id="source-select"></select>
+  <div class="preview-wrap"><img id="source-preview" alt="Предпросмотр выбранного окна" hidden><p id="preview-placeholder" class="muted">Выбери окно из списка</p></div>
+  <p id="source-error" class="error-text" role="status"></p>
+  <div class="modal-actions"><button class="btn" id="source-cancel">Закрыть</button><button class="btn" id="source-disable">Без слайдов</button><button class="btn primary" id="source-confirm" disabled>Использовать окно</button></div>
+</dialog>
+<dialog id="save-modal" class="modal">
+  <h2>Сохранить конспект</h2><p class="muted">Оставь поля пустыми — GigaChat предложит название и категорию. Их можно изменить после сохранения.</p>
+  <label for="note-title">Название</label><input id="note-title" maxlength="120" placeholder="Подобрать автоматически">
+  <label for="note-topic">Категория</label><input id="note-topic" maxlength="120" list="topics" placeholder="Подобрать автоматически"><datalist id="topics"></datalist>
+  <div class="modal-actions"><button class="btn" id="save-cancel">Назад</button><button class="btn primary" id="save-confirm">Сохранить три варианта</button></div>
+</dialog>
+<dialog id="labels-modal" class="modal"><h2>Название и категория</h2><label for="edit-title">Название</label><input id="edit-title" maxlength="120"><label for="edit-topic">Категория</label><input id="edit-topic" maxlength="120" list="topics"><div class="modal-actions"><button class="btn" id="labels-cancel">Назад</button><button class="btn primary" id="labels-confirm">Сохранить</button></div></dialog>
+<dialog id="answer-modal" class="modal answer-modal"><div class="modal-heading"><h2 id="answer-heading">Ответ ИИ</h2><button id="answer-close" class="btn small">Закрыть</button></div><div id="answer-content" class="markdown"></div></dialog>
+<div id="toast" role="status" hidden></div>
 </body></html>

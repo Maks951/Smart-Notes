@@ -1,30 +1,47 @@
-# Verification report — 2026-11-08
+# Проверка v2 — 10 ноября 2026
 
-## Executed successfully
+## Выполнено
 
-- Fresh Python 3.12 virtual environment, installation from requirements.txt.
-- 13 automated tests: token reuse across concurrent calls, refresh after 401, cleanup of uploaded image after truncated reply, timeout without duplicate generation, question pause/continue, finalization tail retention, cancellation, path and symlink rejection, duplicate titles, disk readback, invalid API input/origin, API/WebSocket save/list/read integration.
-- Actual Uvicorn process on localhost with HTTP + real WebSocket connection: start -> text -> save -> list -> read, then graceful shutdown through launcher.
-- node --check for app.js, main.js and preload.js; Python compilation.
-- npm ci --prefix src/static --ignore-scripts installed lockfile dependencies; Electron binary install subsequently completed, but GUI was not executed successfully.
+- 33 Python-теста: базовые проверки v1 сохранены, тест ручной паузы после вопроса заменён проверкой непрерывного конспектирования.
+- JSON нормализации: отдельная вопросительная реплика, проверка булевых флагов/счётчика, перенос незаконченного хвоста, сохранение исходника при невалидном JSON.
+- Медленный ответ ИИ не блокирует приём новой речи и ручных заметок.
+- Ручная заметка посреди незаконченной аудиореплики не разрывает её; хвост соединяется со следующим аудиофрагментом.
+- Финальный хвост, личные заметки, отмена и повторный старт.
+- Отсутствие повторного оформления уже обработанных блоков.
+- Единственная проверка текста по исходнику, возврат к исходнику при ошибке и отсутствие второй проверки при повторном сохранении.
+- Три варианта на диске, повтор только недостающего, чтение после переоткрытия хранилища и миграция старого плоского файла без удаления оригинала.
+- Автоматическое название конспекта только из слайдов получает описания слайдов в контекст.
+- Категория и название обновляются без запросов к модели.
+- Запрет выхода из папки и чтения через символические ссылки.
+- Стабилизация слайдов, возврат к ранее обработанному слайду, небольшое движение курсора, отбрасывание пустого кадра.
+- GET всех вариантов многократно не вызывает LLMClient.
+- Сохранение пустой сессии возвращает приложение в состояние, из которого можно начать новую запись.
+- DOM-тесты JavaScript (jsdom): Markdown, таблицы, формулы, блоки кода, удаление опасной разметки, мгновенный черновик, ручной ввод, ответы без остановки, сохранение выбора слайда, логика сохранения прокрутки, категории, чтение вариантов без генерации, локальный предпросмотр.
+- Контракт IPC Electron проверен с подставным desktopCapturer: исключение собственного окна и монитора, разрешены только перечисленные окна, исчезнувшее окно даёт ошибку без перехода на монитор.
+- Реально запущенный Uvicorn + HTTP + WebSocket: start -> text -> save -> list -> read. Проверено создание full.md, short.md, super.md и source.md.
+- Python синтаксис и Node.js syntax check для JS приложения.
 
-## Not confirmed
+Python-проверки запускались с закреплёнными FastAPI 0.121.1, Uvicorn 0.38.0, httpx 0.28.1, python-dotenv 1.2.1, websockets 15.0.1. Системные устройства и GigaChat заменялись тестовыми объектами там, где это указано в тестах.
 
-- Browser UI and Electron interaction: Chromium launch blocked by runtime restrictions (`socket() ... Operation not permitted`). This is NOT a successful GUI E2E test.
-- Real GigaChat/OAuth network request: no newly supplied validated credential used; secrets found in archive deliberately not used.
-- Real Windows loopback capture, Whisper model download/transcription, screen permissions and model image response.
-- Windows process cleanup on closing Electron and long-duration performance.
+## Не подтверждено в этой среде
 
-## Windows acceptance checklist
+- Визуальная геометрия интерфейса и фактическая прокрутка в браузере/Electron: Chromium не запускается из-за запрета системного socket(), а отдельный доступный браузер не имеет доступа к локальному серверу этой среды. DOM-тесты не являются визуальной приёмкой.
+- Реальный захват системного звука Windows, скачивание/работа Whisper на пользовательской машине.
+- Реальный desktopCapturer Windows с PowerPoint/PDF/браузером, включая минимизацию, DPI и переключение полноэкранного режима.
+- Реальный OAuth/запрос GigaChat и смысловое качество нормализации/конспекта: рабочий ключ пользователя не использовался.
+- Длительная 60–90-минутная лекция, расход токенов и производительность очередей.
 
-1. Start mock/text through launcher. Confirm explicit MOCK label, add text, save, close and reopen app, read saved note. Two identical titles must create two files.
-2. Send a fragment ending in ?, see answer, add another fragment while paused, Continue; verify later speech reappears.
-3. Cancel then start again; old text must not enter new note.
-4. Switch to gigachat/text, use newly issued credentials. Verify a meaningful summary, question answer, short and super views. Check expired/invalid key and disconnected network.
-5. Switch to system capture. Play a 2–3 minute known Russian recording. Check numbers/terms, save immediately after the last sentence; verify tail retained. Repeat twice.
-6. Enable screen capture on a nonprivate test slide. Confirm new slides appear, unchanged ones do not repeat, temporary uploaded files are removed at provider.
-7. Close Electron. Confirm /health becomes unavailable and port 8000 can be reused. Repeat during recording and model generation.
-8. Start with port 8000 occupied, missing package or missing credential; confirm readable error without killing unrelated process.
-9. Run a 60–90 minute lecture and monitor RAM/queue growth and total API usage; current architecture has no enforced queue bound or spending cap.
+## Приёмка на Windows
 
-Release criterion: all applicable checks pass on the target Windows machine with real provider. Passing mocks alone is insufficient.
+1. Обновить зависимости по README и запустить MOCK. Добавить заметку, сохранить, открыть каждый из трёх вариантов. Закрыть и открыть приложение; файлы должны остаться.
+2. Убедиться, что строки библиотеки читаются без наведения и группируются по категории. Изменить название/категорию.
+3. Переключить на GigaChat и системный звук. Произнести/проиграть вопрос, затем продолжить речь. Вопрос должен появиться отдельно, следующая речь продолжать добавляться без кнопки «Продолжить».
+4. Добавить собственную заметку в момент записи. Она должна остаться помеченной личной заметкой. Проверить Ctrl+Enter и сохранение ввода при отключении сервера.
+5. Дождаться периодического оформления. При чтении старого текста прокрутка не должна прыгать вниз; кнопка перехода к новым фрагментам должна работать.
+6. Выбрать окно презентации, проверить предпросмотр. Показать слайды A, B, A: должно быть два описания, без третьего запроса для A. Подождать несколько стабильных кадров после смены.
+7. Переключать описания стрелками и списком. Новый слайд не должен выбивать из чтения предыдущего.
+8. Закрыть выбранное окно/показать пустой кадр. Захват приостанавливается, другие окна не подставляются. Нажать «Источник» и выбрать окно снова.
+9. Проверить длинный ответ: прокрутка внутри панели и кнопка разворачивания. Проверить конспект с таблицей, кодом, формулами $...$ и $$...$$.
+10. Сохранить одно предложение: в конспекте не должно появиться самостоятельной лекции по его теме. Проверить source.md.
+11. Проверить сетевую ошибку при сохранении и создании сокращённых вариантов: исходник и готовые варианты должны остаться, повтор не должен перегенерировать готовые файлы.
+12. После короткой проверки провести обычную лекцию и сравнить итог с исходной записью. Не считать успешный MOCK подтверждением качества GigaChat.

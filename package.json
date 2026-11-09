@@ -1,1 +1,10 @@
-{"name":"smart-notes-launcher","private":true,"scripts":{"start":"python scripts/start.py","check":"python scripts/start.py --check","web":"python scripts/start.py --web"}}
+{
+  "name": "smart-notes-launcher",
+  "private": true,
+  "scripts": {
+    "start": "python scripts/start.py",
+    "check": "python scripts/start.py --check",
+    "web": "python scripts/start.py --web"
+  },
+  "version": "2.0.0"
+}
