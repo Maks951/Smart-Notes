@@ -5,7 +5,7 @@ const {JSDOM}=require('../src/static/node_modules/jsdom');
 const root=path.resolve(__dirname,'../src/static');
 const dom=new JSDOM(fs.readFileSync(path.join(root,'index.html'),'utf8'),{url:'http://127.0.0.1:8000',runScripts:'outside-only',pretendToBeVisual:true});
 const w=dom.window;const css=w.document.createElement('style');css.textContent=fs.readFileSync(path.join(root,'style.css'),'utf8');w.document.head.append(css);const tick=()=>new Promise(r=>setImmediate(r));
-let ws,requests=[],stored=[];
+let ws,requests=[],stored=[],profile={surname:'',first_name:'',nickname:''};
 class Socket {
   static OPEN=1;
   constructor(){ws=this;this.readyState=1;setImmediate(()=>this.onopen?.());}
@@ -19,8 +19,13 @@ w.confirm=()=>true;
 w.fetch=async(url,options)=>{
  requests.push([url,options]);let data={};
  if(url==='/health')data={folder:'/tmp/test-notes',provider:'mock',configured:true,audio_available:false,capture:'text',format_interval:45};
+ else if(url==='/api/profile'){
+   if(options.method==='POST')profile=JSON.parse(options.body);
+   data=profile;
+ }
  else if(url==='/api/conspects')data=stored;
- else if(url.startsWith('/api/conspects/'))data={content:'# Сохранённый конспект\n\n**Определение.**',meta:{id:'a'.repeat(32)+'.md',title:'Матрицы',topic:'Алгебра',available_modes:['full','short','super']}};
+ else if(options.method==='DELETE')stored=stored.filter(note=>url!=='/api/conspects/'+note.id);
+ else if(url.startsWith('/api/conspects/'))data={content:'# Сохранённый конспект\n\n**Определение.**',meta:{id:'a'.repeat(32),title:'Матрицы',topic:'Алгебра',available_modes:['full','short','super']}};
  return {ok:true,json:async()=>data};
 };
 for(const file of ['vendor/marked.umd.js','vendor/purify.min.js','vendor/katex.min.js','markdown.js','app.js'])w.eval(fs.readFileSync(path.join(root,file),'utf8'));
@@ -51,7 +56,7 @@ for(const file of ['vendor/marked.umd.js','vendor/purify.min.js','vendor/katex.m
  Object.defineProperties($('live-note'),{scrollHeight:{value:2000,configurable:true},clientHeight:{value:200,configurable:true}});$('live-note').scrollTop=100;
  await ws.emit({type:'note_update',blocks:[{text:'Новая реплика',source:'audio',at:5}],draft:[]});
  assert.equal($('live-note').scrollTop,100);assert(!$('jump-latest').hidden);
- stored=[{id:'a'.repeat(32)+'.md',title:'Матрицы',topic:'Алгебра',date:'2026-11-10',available_modes:['full','short','super']}];
+ stored=[{id:'a'.repeat(32),title:'Матрицы',topic:'Алгебра',date:'2026-11-10',available_modes:['full','short','super']}];
  await ws.emit({type:'saved',title:'Матрицы'});await ws.emit({type:'state',state:'IDLE'});
  assert.equal(w.document.querySelector('.note-item').disabled,false);
  assert(w.document.querySelector('.topic-group summary').textContent.includes('Алгебра'));
@@ -61,6 +66,14 @@ for(const file of ['vendor/marked.umd.js','vendor/purify.min.js','vendor/katex.m
  $('view-mode').value='short';await $('view-mode').onchange();
  assert(requests.some(([p])=>p.includes('?mode=short')));
  assert(!requests.some(([p])=>p.includes('/variants')));
+ await $('open-profile').onclick();
+ $('profile-surname').value='Иванов';$('profile-first-name').value='Иван';$('profile-nickname').value='@ivan';
+ await $('profile-form').onsubmit({preventDefault(){}});
+ await $('open-profile').onclick();assert.equal($('profile-nickname').value,'@ivan');
+ $('profile-cancel').click();
+ w.confirm=()=>false;await $('delete-note').onclick();assert.equal(stored.length,1);
+ w.confirm=()=>true;await $('delete-note').onclick();assert.equal(stored.length,0);
+ assert.equal(w.document.querySelectorAll('.note-item').length,0);assert($('home-screen').classList.contains('active'));
  // Source preview remains local and does not invoke the slide API before recording.
  let frameCalls=0;
  w.electronAPI={listSources:async()=>[{id:'window:7:0',name:'PowerPoint'}],captureFrame:async()=>{frameCalls++;return {id:'window:7:0',name:'PowerPoint',image:'test'};}};

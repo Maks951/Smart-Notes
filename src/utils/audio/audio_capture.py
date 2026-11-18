@@ -82,15 +82,16 @@ class SystemAudioCapture:
         if not self._started and self._recorder is None:
             return
         self._stop_event.set()
-        thread = self._thread
-        if thread and thread.is_alive():
-            thread.join(timeout=3.0)
-        recorder, self._recorder = self._recorder, None
+        recorder = self._recorder
         if recorder is not None:
             try:
                 recorder.stop_recording()
             except Exception:
                 log.exception("Failed to stop audio recorder cleanly")
+        thread = self._thread
+        if thread and thread.is_alive():
+            thread.join()
+        self._recorder = None
         self._started = False
         log.info("System audio capture stopped")
 

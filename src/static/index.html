@@ -16,9 +16,10 @@
   <div class="brand"><div class="brand-icon">SN</div><div><strong>Smart Notes</strong><small>Твоя учёба · без лишнего</small></div></div>
   <div class="section-label">ХРАНИЛИЩЕ</div>
   <div class="folder-box"><strong>Папка конспектов</strong><div id="folder-path" class="muted path">Подключение…</div><button id="choose-folder" class="btn small">Выбрать папку</button></div>
+  <button id="open-profile" class="btn small">Мой профиль</button>
   <div class="library-header"><span class="section-label">МОИ КОНСПЕКТЫ</span><span id="note-count" class="muted">0</span></div>
   <div class="library" id="library"></div>
-  <div class="sidebar-footer"><span>Smart Notes · v2</span><span id="provider-label"></span></div>
+  <div class="sidebar-footer"><span>Smart Notes</span><span id="provider-label"></span></div>
 </aside>
 <main class="workspace">
   <header class="topbar"><div id="breadcrumb">Smart Notes <span class="muted">/ Главная</span></div><span id="status-text" role="status">Подключение…</span></header>
@@ -63,13 +64,13 @@
     <div class="record-controls"><span id="elapsed" class="muted">Ручные заметки доступны во время записи</span><div><button class="btn danger" id="cancel-button">Отменить</button><button class="btn primary" id="save-button">Сохранить конспект</button></div></div>
   </section>
   <section class="screen view-screen" id="view-screen">
-    <div class="view-toolbar"><button class="btn small" id="back-button">← К библиотеке</button><div><button id="edit-labels" class="btn small">Название и категория</button><select id="view-mode" aria-label="Вариант конспекта"><option value="full">Полный</option><option value="short">Сжатый</option><option value="super">Суперсжатый</option></select></div></div>
+    <div class="view-toolbar"><button class="btn small" id="back-button">← К библиотеке</button><div><button id="delete-note" class="btn small danger">Удалить конспект</button><button id="edit-labels" class="btn small">Название и категория</button><select id="view-mode" aria-label="Вариант конспекта"><option value="full">Полный</option><option value="short">Сжатый</option><option value="super">Суперсжатый</option></select></div></div>
     <div id="variant-status" class="notice" hidden></div><button id="build-variants" class="btn" hidden>Подготовить недостающие варианты</button>
     <article id="document-content" class="document markdown"></article>
   </section>
 </main>
 <dialog id="consent-modal" class="modal">
-  <h2>Новая лекция</h2><p class="muted">Выбери источники. Свои заметки можно добавлять в любой момент.</p>
+  <h2>Новая лекция</h2><p class="muted">Через 2 часа запись завершится автоматически. Для одной лекции доступны 50 слайдов и ответы на 100 вопросов.</p>
   <label class="check-row"><input id="capture-audio" type="checkbox"> Записывать системный звук</label><p id="audio-hint" class="muted small-text"></p>
   <label class="check-row"><input id="capture-screen" type="checkbox"> Обрабатывать слайды из выбранного окна</label>
   <div class="source-choice"><span id="chosen-source" class="muted">Окно не выбрано</span><button class="btn small" id="choose-source">Выбрать окно</button></div>
@@ -89,6 +90,15 @@
   <label for="note-title">Название</label><input id="note-title" maxlength="120" placeholder="Подобрать автоматически">
   <label for="note-topic">Категория</label><input id="note-topic" maxlength="120" list="topics" placeholder="Подобрать автоматически"><datalist id="topics"></datalist>
   <div class="modal-actions"><button class="btn" id="save-cancel">Назад</button><button class="btn primary" id="save-confirm">Сохранить три варианта</button></div>
+</dialog>
+<dialog id="profile-modal" class="modal">
+  <form id="profile-form">
+    <h2>Мой профиль</h2>
+    <label for="profile-surname">Фамилия</label><input id="profile-surname" maxlength="120" autocomplete="family-name">
+    <label for="profile-first-name">Имя</label><input id="profile-first-name" maxlength="120" autocomplete="given-name">
+    <label for="profile-nickname">Ник</label><input id="profile-nickname" maxlength="120" autocomplete="nickname">
+    <div class="modal-actions"><button type="button" class="btn" id="profile-cancel">Назад</button><button type="submit" class="btn primary" id="profile-save">Сохранить</button></div>
+  </form>
 </dialog>
 <dialog id="labels-modal" class="modal"><h2>Название и категория</h2><label for="edit-title">Название</label><input id="edit-title" maxlength="120"><label for="edit-topic">Категория</label><input id="edit-topic" maxlength="120" list="topics"><div class="modal-actions"><button class="btn" id="labels-cancel">Назад</button><button class="btn primary" id="labels-confirm">Сохранить</button></div></dialog>
 <dialog id="answer-modal" class="modal answer-modal"><div class="modal-heading"><h2 id="answer-heading">Ответ ИИ</h2><button id="answer-close" class="btn small">Закрыть</button></div><div id="answer-content" class="markdown"></div></dialog>

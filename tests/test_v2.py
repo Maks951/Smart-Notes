@@ -9,7 +9,7 @@ from unittest.mock import patch, AsyncMock
 from PIL import Image, ImageDraw
 from fastapi.testclient import TestClient
 from src.server import server
-from src.server.orchestrator import Orchestrator, AppState
+from src.server.orchestrator import Orchestrator, AppState, NotePart
 from src.server.text_processing import parse_normalised, plausible_edit
 from src.server.conspect_storage import ConspectStorage
 from src.server.note_builder import NoteBuilder
@@ -74,7 +74,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         await self.o.process_now();await started.wait()
         await asyncio.wait_for(self.o.ingest_text('Следующая реплика.'),.2)
         await asyncio.wait_for(self.o.ingest_text('Мой пример.','manual'),.2)
-        self.assertIn('Мой пример.', self.o.transcript())
+        self.assertNotIn('Мой пример.', self.o.transcript())
         self.assertEqual(self.o.state,AppState.CONSPECTING)
         gate.set();await asyncio.gather(*tuple(self.o._answers))
         await self.o.process_now()
@@ -89,14 +89,19 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         await self.o.process_now()
         await asyncio.gather(*tuple(self.o._answers))
         self.assertEqual(' '.join(self.o.qa_pairs[0].question.split()),'Что такое ранг матрицы?')
-        self.assertIn('Не забыть эту тему',self.o.transcript())
+        self.assertNotIn('Не забыть эту тему',self.o.transcript())
 
     async def test_bad_json_preserves_source_without_guessing_questions(self):
         self.ai.replies=['not json']
         await self.o.ingest_text('Что такое ранг? Число независимых строк.')
-        await self.o.process_now()
-        self.assertEqual(len(self.o.qa_pairs),0)
+        with self.assertRaises(RuntimeError):
+            await self.o.process_now()
+        self.assertEqual(self.o.qa_pairs, [])
+        self.assertEqual(self.o.note_parts, [])
+        self.assertEqual(len(self.o.pending), 1)
+        await self.o.finalize()
         self.assertIn('Число независимых строк.', '\n'.join(self.o.note_parts))
+
     async def test_final_tail_and_manual_note_are_retained(self):
         await self.o.ingest_text('Незаконченный важный')
         await self.o.process_now()
@@ -125,8 +130,11 @@ class BundleTests(unittest.IsolatedAsyncioTestCase):
         self.builder=NoteBuilder(self.ai,self.s,self.notice)
     async def asyncTearDown(self):self.tmp.cleanup()
     async def test_exactly_one_review_and_three_persisted_variants(self):
-        name=self.s.create('Закон Ома: I = U / R.','черновик')
-        await self.builder.finish(name,'Закон Ома: I = U / R.','Закон Ома: I = U / R.',[],[],title='Закон Ома',topic='Физика')
+        body='Закон Ома: I = U / R.'
+        parts=[NotePart([('audio', body)], 0)]
+        prepared=await self.builder.prepare(body,parts,body,[],[],title='Закон Ома',topic='Физика')
+        name=self.s.create(**prepared)
+        await self.builder.variants(name)
         self.assertEqual(sum('[TASK:review]' in p for p in self.ai.calls),1)
         self.assertEqual(self.s.metadata(name)['available_modes'],['full','short','super'])
         before=len(self.ai.calls)
@@ -134,19 +142,19 @@ class BundleTests(unittest.IsolatedAsyncioTestCase):
             for mode in ('full','short','super'):self.assertIn('Закон Ома',self.s.read(name,mode))
         await self.builder.variants(name)
         self.assertEqual(len(self.ai.calls),before)
-        self.assertEqual(self.s.read_source(name),'Закон Ома: I = U / R.')
+        self.assertEqual({p.name for p in self.s.bundle(name).iterdir()}, {'metadata.md','full.md','short.md','super.md'})
         restarted=ConspectStorage(self.tmp.name)
         self.assertEqual(restarted.list_all()[0]['topic'],'Физика')
     async def test_slide_only_note_uses_descriptions_for_auto_title(self):
-        name=self.s.create('','# Лекция')
-        await self.builder.finish(name,'','',[{'description':'Матрицы и определители.'}],[])
+        prepared=await self.builder.prepare('',[],'',[{'description':'Матрицы и определители.','status':'ready'}],[])
+        name=self.s.create(**prepared)
         prompt=next(p for p in self.ai.calls if '[TASK:labels]' in p)
         self.assertIn('Матрицы и определители.',prompt)
         self.assertEqual(sum('[TASK:review]' in p for p in self.ai.calls),0)
         self.assertIn('Матрицы и определители.',self.s.read(name))
 
     async def test_failed_compression_retries_only_missing_mode(self):
-        name=self.s.create('Источник.','# Лекция\nИсточник.')
+        name=self.s.create('# Лекция\nИсточник.')
         self.ai.replies=[LLMError('down'),'Суперкратко.']
         await self.builder.variants(name)
         self.assertEqual(self.s.metadata(name)['available_modes'],['full','super'])
@@ -154,32 +162,39 @@ class BundleTests(unittest.IsolatedAsyncioTestCase):
         await self.builder.variants(name)
         self.assertEqual(len(self.ai.calls)-before,1)
         self.assertEqual(self.s.metadata(name)['status'],'ready')
-    async def test_review_failure_uses_source_and_is_not_repeated(self):
-        source='Одна исходная фраза.';name=self.s.create(source,source)
-        self.ai.replies=[LLMError('no review'),'кратко','сверхкратко']
-        await self.builder.finish(name,'ВЫДУМАННЫЙ ФАКТ',source,[],[],title='Лекция',topic='Тест')
-        self.assertNotIn('ВЫДУМАННЫЙ',self.s.read(name))
-        self.assertIn(source,self.s.read(name))
-        await self.builder.finish(name,'ВЫДУМАННЫЙ ФАКТ',source,[],[],title='Лекция',topic='Тест')
-        self.assertEqual(sum('[TASK:review]' in p for p in self.ai.calls),1)
-        self.assertNotIn('ВЫДУМАННЫЙ',self.s.read(name))
-    async def test_legacy_migration_preserves_original_and_full_mode(self):
-        path=self.s.save('# Старый конспект\nТекст.')
-        await self.builder.variants(path.name)
-        self.assertEqual(path.read_text(),'# Старый конспект\nТекст.')
-        self.assertEqual(self.s.metadata(path.name)['available_modes'],['full','short','super'])
-        self.assertEqual(len(self.s.list_all()),1)
+    async def test_review_and_label_failures_preserve_processed_body(self):
+        body='Оформленное определение.'; raw='Сырая речь.'
+        self.ai.replies=[LLMError('no review'), LLMError('no labels')]
+        prepared=await self.builder.prepare(body,[NotePart([('audio',body)],0)],raw,[],[])
+        name=self.s.create(**prepared)
+        self.assertEqual(self.s.metadata(name)['review'],'failed')
+        self.assertIn(body,self.s.read(name))
+        self.assertNotIn(raw,self.s.read(name))
+        labels=json.loads(self.ai.calls[-1].split('DATA_JSON:\n')[1])
+        self.assertEqual(labels['source'],body)
+
+    async def test_previous_formats_are_ignored(self):
+        old=Path(self.tmp.name)/('a'*32)
+        old.mkdir()
+        (old/'full.md').write_text('Old',encoding='utf-8')
+        (old/'metadata.json').write_text('{}',encoding='utf-8')
+        old.with_suffix('.md').write_text('Flat',encoding='utf-8')
+        self.assertEqual(self.s.list_all(),[])
+        with self.assertRaises(FileNotFoundError): self.s.read(old.name)
+        with self.assertRaises(FileNotFoundError): self.s.delete(old.name)
+        self.assertTrue(old.is_dir())
+
     async def test_labels_update_all_modes_without_requests(self):
-        name=self.s.create('A','# Старое\nA')
+        name=self.s.create('# Старое\nA')
         await self.builder.variants(name);before=len(self.ai.calls)
         self.s.update_labels(name,'Новое','Алгебра')
         for mode in ('full','short','super'):self.assertTrue(self.s.read(name,mode).startswith('# Новое'))
         self.assertEqual(len(self.ai.calls),before)
         self.assertEqual(self.s.metadata(name)['topic'],'Алгебра')
     async def test_bundle_symlink_rejected(self):
-        name='a'*32+'.md'
+        name='a'*32
         with tempfile.TemporaryDirectory() as out:
-            (Path(self.tmp.name)/name[:-3]).symlink_to(out,target_is_directory=True)
+            (Path(self.tmp.name)/name).symlink_to(out,target_is_directory=True)
             with self.assertRaises(ValueError):self.s.read(name)
 
 class SlideTests(unittest.TestCase):
@@ -207,7 +222,7 @@ class CacheAPITests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(server,'DEFAULT_DIR',Path(tmp)), patch.object(server,'LLMClient',ScriptAI):
             with TestClient(server.app) as c:
                 s=server.app.state.session
-                name=s.storage.create('Источник','# Полный\nИсточник')
+                name=s.storage.create('# Полный\nИсточник')
                 s.storage.write_mode(name,'short','# Краткий');s.storage.write_mode(name,'super','# Очень краткий')
                 for _ in range(4):
                     for mode in ('full','short','super'):

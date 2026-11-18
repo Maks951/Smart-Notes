@@ -1,101 +1,112 @@
-"""Atomic per-lecture bundles, with read-only compatibility for v1 flat .md files."""
-import json
+"""Local Markdown bundles for the current Smart Notes format."""
 import os
 import re
+import shutil
 import uuid
 from pathlib import Path
 from datetime import datetime
+from tempfile import TemporaryDirectory
 
 MODES = ('full', 'short', 'super')
+FIELDS = {'title': 'Название', 'topic': 'Тема', 'created_at': 'Дата',
+          'status': 'Состояние', 'review': 'Сверка с речью'}
+PERSONAL_HEADING = '## Дополнения пользователя'
+STATES = {'processing': 'Создаются варианты', 'ready': 'Готово', 'partial': 'Есть неполные варианты',
+          'passed': 'Выполнена', 'failed': 'Не удалась', 'not_applicable': 'Нет речи для сверки'}
+
+
+def atomic_write(path, text):
+    temp = path.parent / ('.' + uuid.uuid4().hex + '.tmp')
+    try:
+        with temp.open('x', encoding='utf-8') as file:
+            file.write(text)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
 
 class ConspectStorage:
     def __init__(self, base_dir):
         self.base_dir = Path(base_dir).resolve()
         self.base_dir.mkdir(parents=True, exist_ok=True)
 
-    def path(self, name):
-        if not re.fullmatch(r'[0-9a-f]{32}\.md', name): raise ValueError('Недопустимое имя файла')
-        path = (self.base_dir / name).resolve()
-        if path.parent != self.base_dir: raise ValueError('Недопустимый путь')
-        return path
-
-    def bundle(self, name, create=False):
-        self.path(name)
-        path = self.base_dir / name[:-3]
+    def bundle(self, name):
+        if not re.fullmatch(r'[0-9a-f]{32}', name):
+            raise ValueError('Недопустимый идентификатор конспекта')
+        path = self.base_dir / name
         if path.is_symlink() or path.resolve().parent != self.base_dir:
             raise ValueError('Недопустимая папка конспекта')
-        if create: path.mkdir(exist_ok=True)
         return path
 
-    def _file(self, name, filename, create=False):
-        directory = self.bundle(name, create)
+    def _file(self, name, filename):
+        directory = self.bundle(name)
         path = directory / filename
         if path.is_symlink() or path.resolve().parent != directory:
             raise ValueError('Недопустимый путь в конспекте')
         return path
 
     @staticmethod
-    def _write(path, text):
-        temp = path.parent / ('.' + uuid.uuid4().hex + '.tmp')
-        try:
-            with temp.open('x', encoding='utf-8') as f:
-                f.write(text); f.flush(); os.fsync(f.fileno())
-            os.replace(temp, path)
-        finally: temp.unlink(missing_ok=True)
+    def _meta_text(meta):
+        lines = ['# Метаданные конспекта', '']
+        for key, label in FIELDS.items():
+            value = meta[key]
+            if key in ('status', 'review'):
+                value = STATES[value]
+            lines.append(f'- {label}: {value}')
+        return '\n'.join(lines) + '\n\n' + PERSONAL_HEADING + '\n' + meta.get('additions', '\n')
 
-    def create(self, source, full, title='Лекция', topic='Без темы'):
-        name = uuid.uuid4().hex + '.md'
-        self.bundle(name, create=True)
-        self._write(self._file(name, 'source.md'), source)
-        self._write(self._file(name, 'full.md'), full)
-        self.write_meta(name, {'id': name, 'title': title, 'topic': topic,
-            'created_at': datetime.now().isoformat(timespec='seconds'),
-            'status': 'processing', 'review': 'pending', 'modes': {'full': 'ready', 'short': 'pending', 'super': 'pending'}})
+    def create(self, full, title='Лекция', topic='Без темы', review='not_applicable'):
+        name = uuid.uuid4().hex
+        meta = dict(title=clean_label(title, 'Лекция'), topic=clean_label(topic, 'Без темы'),
+                    created_at=datetime.now().isoformat(timespec='seconds'), status='processing', review=review)
+        # The library only sees a note once both required files exist.
+        with TemporaryDirectory(dir=self.base_dir) as temp:
+            staged = Path(temp) / 'note'
+            staged.mkdir()
+            atomic_write(staged / 'full.md', full)
+            atomic_write(staged / 'metadata.md', self._meta_text(meta))
+            staged.rename(self.bundle(name))
         return name
 
-    def save(self, markdown, topic=None):
-        """v1-compatible flat file helper; the app uses create() for v2 bundles."""
-        path = self.path(uuid.uuid4().hex + '.md')
-        self._write(path, markdown)
-        return path
+    def metadata(self, name):
+        text = self._file(name, 'metadata.md').read_text(encoding='utf-8')
+        header, marker, additions = text.partition('\n' + PERSONAL_HEADING + '\n')
+        fields = dict(line[2:].split(': ', 1) for line in header.splitlines() if line.startswith('- ') and ': ' in line)
+        if not marker or any(label not in fields for label in FIELDS.values()):
+            raise ValueError('Повреждены метаданные конспекта')
+        meta = {key: fields[label] for key, label in FIELDS.items()}
+        codes = {value: key for key, value in STATES.items()}
+        for key in ('status', 'review'):
+            if meta[key] not in codes: raise ValueError('Неизвестное состояние конспекта')
+            meta[key] = codes[meta[key]]
+        available = [m for m in MODES if self._file(name, m+'.md').is_file()]
+        if 'full' not in available: raise FileNotFoundError('Полный конспект отсутствует')
+        return dict(meta, id=name, available_modes=available, additions=additions)
+
+    def write_meta(self, name, meta):
+        # Preserve user-written Markdown when updating machine-managed fields.
+        meta = dict(meta, additions=self.metadata(name)['additions'])
+        atomic_write(self._file(name, 'metadata.md'), self._meta_text(meta))
 
     def write_mode(self, name, mode, text):
         if mode not in MODES: raise ValueError('Неизвестный режим')
-        self._write(self._file(name, mode+'.md', create=True), text)
-
-    def write_meta(self, name, meta):
-        self._write(self._file(name, 'metadata.json', create=True), json.dumps(meta, ensure_ascii=False, indent=2))
-
-    def metadata(self, name):
-        path = self._file(name, 'metadata.json')
-        if path.exists():
-            data = json.loads(path.read_text(encoding='utf-8'))
-            if not isinstance(data, dict): raise ValueError('Повреждены метаданные')
-            # A failed write/restart must never advertise a missing variant as ready.
-            data['available_modes'] = [m for m in MODES if self._file(name, m+'.md').is_file()]
-            return data
-        path = self.path(name)
-        text = path.read_text(encoding='utf-8')
-        return {'id': name, 'title': text.splitlines()[0].lstrip('# ').strip() if text else 'Лекция',
-                'topic': 'Без темы', 'created_at': datetime.fromtimestamp(path.stat().st_mtime).isoformat(),
-                'status': 'legacy', 'review': 'unknown', 'modes': {'full':'ready'}, 'available_modes':['full']}
+        atomic_write(self._file(name, mode+'.md'), text)
 
     def read(self, name, mode='full'):
         if mode not in MODES: raise ValueError('Неизвестный режим')
-        path = self._file(name, mode+'.md')
-        if path.is_file(): return path.read_text(encoding='utf-8')
-        if mode == 'full': return self.path(name).read_text(encoding='utf-8')
-        raise FileNotFoundError('Этот вариант ещё не подготовлен')
+        self.metadata(name)
+        return self._file(name, mode+'.md').read_text(encoding='utf-8')
 
-    def read_source(self, name):
-        path = self._file(name, 'source.md')
-        return path.read_text(encoding='utf-8') if path.is_file() else self.read(name)
+    def delete(self, name):
+        self.metadata(name)
+        shutil.rmtree(self.bundle(name))
 
     def update_labels(self, name, title, topic):
         meta = self.metadata(name)
         meta['title'] = clean_label(title, 'Лекция')
         meta['topic'] = clean_label(topic, 'Без темы')
-        # Migrates only metadata/variants for a legacy file; keeps its original bytes.
         for mode in meta['available_modes']:
             text = self.read(name, mode)
             lines = text.splitlines()
@@ -105,18 +116,16 @@ class ConspectStorage:
         return meta
 
     def list_all(self):
-        names = {p.name for p in self.base_dir.glob('*.md') if re.fullmatch(r'[0-9a-f]{32}\.md',p.name)}
-        names.update(p.name+'.md' for p in self.base_dir.iterdir() if p.is_dir() and re.fullmatch(r'[0-9a-f]{32}',p.name))
         notes = []
-        for name in names:
+        for path in self.base_dir.iterdir():
+            if not re.fullmatch(r'[0-9a-f]{32}', path.name) or not path.is_dir(): continue
             try:
-                meta = self.metadata(name)
-                meta['date'] = meta.get('created_at','')[:10]
+                meta = self.metadata(path.name)
+                meta['date'] = meta['created_at'][:10]
                 notes.append(meta)
             except (ValueError, OSError): continue
-        return sorted(notes, key=lambda n:n.get('created_at',''), reverse=True)
+        return sorted(notes, key=lambda n:n['created_at'], reverse=True)
 
 
 def clean_label(value, fallback):
-    # Labels are never used as filesystem paths.
     return re.sub(r'[\x00-\x1f#*`<>]', '', ' '.join(str(value or '').split()))[:120].strip() or fallback

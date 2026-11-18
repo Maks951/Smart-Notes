@@ -9,15 +9,15 @@ from unittest.mock import patch
 import httpx
 from fastapi.testclient import TestClient
 from src.server.conspect_storage import ConspectStorage
-from src.server.orchestrator import Orchestrator, NormaliseResult, AppState
+from src.server.orchestrator import Orchestrator, AppState
 from src.llm.client import LLMClient, LLMError
 from src.server import server
 
 class StorageTests(unittest.TestCase):
     def test_roundtrip_and_same_title(self):
         with tempfile.TemporaryDirectory() as d:
-            s=ConspectStorage(d); a=s.save('# Title\nA'); b=s.save('# Title\nB')
-            self.assertNotEqual(a,b); self.assertEqual(s.read(a.name),'# Title\nA')
+            s=ConspectStorage(d); a=s.create('# Title\nA'); b=s.create('# Title\nB')
+            self.assertNotEqual(a,b); self.assertEqual(s.read(a),'# Title\nA')
             self.assertEqual(len(ConspectStorage(d).list_all()),2)
     def test_paths_rejected(self):
         with tempfile.TemporaryDirectory() as d:
@@ -26,7 +26,7 @@ class StorageTests(unittest.TestCase):
     def test_symlink_rejected(self):
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as outside:
             target=Path(outside)/'x';target.write_text('secret')
-            link=Path(d)/('a'*32+'.md')
+            link=Path(d)/('a'*32)
             try:link.symlink_to(target)
             except OSError:self.skipTest('Symlinks unavailable')
             with self.assertRaises(ValueError):ConspectStorage(d).read(link.name)
@@ -84,21 +84,21 @@ class LLMTests(unittest.IsolatedAsyncioTestCase):
 class QueueTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         class AI:
-            async def chat(self,prompt):return 'answer'
+            async def chat(self,prompt):return LLMClient._mock(prompt)
         self.o=Orchestrator(AI());self.o.start()
     async def asyncTearDown(self):await self.o.cancel()
     async def test_question_does_not_pause(self):
-        await self.o.ingest(NormaliseResult({'is_question':True},'Why?'))
+        await self.o.ingest_text('Why?'); await self.o.process_now()
         await asyncio.sleep(0)
         self.assertEqual(self.o.state,AppState.CONSPECTING)
-        await self.o.ingest(NormaliseResult({},'Later speech'))
-        self.assertIn('Later speech',self.o.note_parts)
+        await self.o.ingest_text('Later speech.'); await self.o.process_now()
+        self.assertIn('Later speech.',self.o.note_parts)
         self.assertEqual(len(self.o.qa_pairs),1)
     async def test_finalize_preserves_pending(self):
-        await self.o.ingest(NormaliseResult({},'Tail of lecture'))
+        await self.o.ingest_text('Tail of lecture')
         self.assertIn('Tail of lecture',await self.o.finalize())
     async def test_cancel_reset(self):
-        await self.o.ingest(NormaliseResult({},'Discard me'));await self.o.cancel();self.o.start()
+        await self.o.ingest_text('Discard me');await self.o.cancel();self.o.start()
         self.assertFalse(self.o.note_parts);self.assertFalse(self.o.pending)
 
 class APITests(unittest.TestCase):

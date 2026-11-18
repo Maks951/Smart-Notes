@@ -129,7 +129,7 @@ class LLMClient:
             return json.dumps({'num_normalised':len(utterances), 'normalised':utterances or None,
                                'leftover':{tail:'right'} if tail else None}, ensure_ascii=False)
         if '[TASK:review]' in prompt:
-            return '{"is_valid": true, "corrected_text": null}'
+            return '{"corrections": {}}'
         if '[TASK:labels]' in prompt:
             title = ' '.join(re.sub(r'\[[^]]+\]', '', source).split()[:7]) or 'Лекция'
             return json.dumps({'title':title, 'category':'Без темы'}, ensure_ascii=False)

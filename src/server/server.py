@@ -1,7 +1,7 @@
 """Single-user localhost API; run exactly one worker."""
 import asyncio
 import base64
-import json
+import time
 import importlib.util
 import logging
 import os
@@ -18,11 +18,15 @@ from src.llm.client import LLMClient
 from src.server.orchestrator import Orchestrator, AppState
 from src.server.conspect_storage import ConspectStorage
 from src.server.note_builder import NoteBuilder
+from src.server import user_profile
 from src.utils.screens.vision_processor import VisionProcessor
 
 log = logging.getLogger(__name__)
 STATIC = Path(__file__).resolve().parents[1] / 'static'
 ALLOWED_ORIGINS = {'http://127.0.0.1:8000', 'http://localhost:8000'}
+
+MAX_LECTURE_SECONDS = 7200
+MAX_SLIDES = 50
 
 class Session:
     def __init__(self):
@@ -38,6 +42,9 @@ class Session:
         self.consumer = None
         self.accepting = False
         self.saving = False
+        self.deadline_task = None
+        self.deadline = 0.0
+        self.prepared = None
         self.save_id = None
         self.capture_audio = False
         self.source_name = ''
@@ -48,6 +55,20 @@ class Session:
         self.orch.on_warning(self.notice)
 
     def ui_state(self): return 'SAVING' if self.saving else self.orch.state.name
+
+    def recording(self):
+        return self.accepting and time.monotonic() < self.deadline
+
+    async def _finish_at_deadline(self):
+        await asyncio.sleep(max(0, self.deadline - time.monotonic()))
+        async with self.lock:
+            if self.accepting:
+                try:
+                    await self.save()
+                except Exception as exc:
+                    log.exception('Automatic save failed')
+                    await self.notice(str(exc) if isinstance(exc, (RuntimeError, ValueError)) else
+                                      'Автосохранение не удалось. Повторите сохранение.')
 
     async def notice(self, message): await self.broadcast({'type':'status','message':message})
 
@@ -69,13 +90,14 @@ class Session:
             finally: self.incoming.task_done()
 
     async def start(self, audio=None, screen=False, source_name=''):
-        if self.accepting or self.orch.state not in {AppState.IDLE, AppState.DONE}:
+        if self.accepting or self.orch.state != AppState.IDLE:
             raise ValueError('Сначала сохраните или отмените текущую лекцию')
         if self.ai.provider != 'mock' and not self.ai.credentials: raise ValueError('Задайте GIGACHAT_CREDENTIALS в .env')
         if audio is None: audio = os.getenv('CAPTURE_MODE','text') == 'system'
         if audio and os.name != 'nt': raise ValueError('Системный звук поддерживается на Windows')
         await self.orch.reset()
         self.save_id = None
+        self.prepared = None
         self.capture_audio = audio
         self.screen_enabled = screen
         self.source_name = source_name
@@ -86,6 +108,8 @@ class Session:
         self.orch.start()
         self.consumer = asyncio.create_task(self.consume())
         self.accepting = True
+        self.deadline = self.orch.started_at + MAX_LECTURE_SECONDS
+        self.deadline_task = asyncio.create_task(self._finish_at_deadline())
         try:
             if audio:
                 from src.utils.audio.stt_engine import STTEngine
@@ -93,7 +117,11 @@ class Session:
                 loop = asyncio.get_running_loop()
                 self.stt = STTEngine(on_text=lambda text: loop.call_soon_threadsafe(self.incoming.put_nowait,(text,'audio')),
                                      model_size=os.getenv('WHISPER_MODEL','small'))
-                self.audio = SystemAudioCapture(on_audio=self.stt.feed_audio)
+                stt, cutoff = self.stt, self.deadline
+                def feed_audio(chunk):
+                    if time.monotonic() < cutoff:
+                        stt.feed_audio(chunk)
+                self.audio = SystemAudioCapture(on_audio=feed_audio)
                 await self.notice('Подготовка распознавания звука… При первом запуске загружается модель.')
                 await asyncio.to_thread(self.stt.start)
                 await asyncio.to_thread(self.audio.start)
@@ -106,6 +134,10 @@ class Session:
 
     async def stop_capture(self):
         self.accepting = False
+        timer, self.deadline_task = self.deadline_task, None
+        if timer and timer is not asyncio.current_task():
+            timer.cancel()
+            await asyncio.gather(timer, return_exceptions=True)
         if self.audio:
             await asyncio.to_thread(self.audio.stop); self.audio = None
         if self.stt:
@@ -120,11 +152,18 @@ class Session:
         # A slide already accepted by the API finishes before save/cancel.
         async with self.slide_lock: pass
 
+    async def cancel(self):
+        await self.stop_capture()
+        await self.orch.cancel()
+        self.save_id = None
+        self.prepared = None
+
     async def accept_slide(self, image, source):
-        if not self.accepting or not self.screen_enabled: raise ValueError('Захват слайдов не включён')
+        if not self.recording() or not self.screen_enabled: raise ValueError('Захват слайдов не включён')
         if self.slide_lock.locked(): return {'status':'busy'}
         async with self.slide_lock:
             if not self.accepting: return {'status':'stopped'}
+            if len(self.orch.slides) >= MAX_SLIDES: return {'status': 'limit'}
             status, known, signature = await asyncio.to_thread(self.tracker.inspect, image, source)
             if status != 'new': return {'status':status,'slide_id':known}
             slide_id = len(self.orch.slides)+1
@@ -145,9 +184,8 @@ class Session:
             return {'status':slide['status'], 'slide_id':slide_id}
 
     async def retry_slide(self, slide_id, image, source):
-        if not self.accepting: raise ValueError('Повтор доступен во время записи')
+        if not self.recording(): raise ValueError('Повтор доступен во время записи')
         async with self.slide_lock:
-            if not self.accepting: raise ValueError('Запись уже остановлена')
             if not 1 <= slide_id <= len(self.orch.slides): raise ValueError('Слайд не найден')
             slide = self.orch.slides[slide_id-1]
             if slide['status'] != 'error': return {'status':slide['status']}
@@ -165,26 +203,28 @@ class Session:
 
     async def save(self, title='', topic=''):
         self.saving = True
+        self.accepting = False
         await self.broadcast({'type':'state','state':'SAVING'})
         try:
             await self.stop_capture()
-            source = self.orch.transcript()
-            if not source.strip() and not self.orch.slides:
+            body = await self.orch.finalize()
+            if not body.strip() and not self.orch.slides:
                 await self.orch.cancel()
                 raise ValueError('Нет текста или слайдов для сохранения. Можно начать новую запись.')
-            if not self.save_id:
-                # Durable source first, before potentially slow/failing generation.
-                self.save_id = self.storage.create(source, '# Лекция\n\n'+source)
-            self.storage._write(self.storage._file(self.save_id,'slides.json'),
-                                json.dumps(self.orch.slides,ensure_ascii=False,indent=2))
-            body = await self.orch.finalize()
-            await self.notice('Исходная запись сохранена. Проверяем итоговый конспект…')
             builder = NoteBuilder(self.ai, self.storage, self.notice)
-            meta = await builder.finish(self.save_id, body, source, self.orch.slides, self.orch.qa_pairs, title, topic)
+            if self.prepared is None:
+                await self.notice('Обработка завершена. Готовим полный конспект…')
+                self.prepared = await builder.prepare(body, self.orch.parts, self.orch.transcript(),
+                                                      self.orch.slides, self.orch.qa_pairs, title, topic)
+            if self.save_id is None:
+                self.save_id = self.storage.create(**self.prepared)
+            await builder.variants(self.save_id)
+            meta = self.storage.metadata(self.save_id)
             result = {'id':self.save_id,'content':self.storage.read(self.save_id),'title':meta['title'],'meta':meta}
             await self.broadcast({'type':'saved', **result})
             self.saving = False
             await self.orch.reset()
+            self.prepared = None
             return result
         finally:
             self.saving = False
@@ -192,11 +232,13 @@ class Session:
 
 @asynccontextmanager
 async def lifespan(app):
+    user_profile.load()
     app.state.session = Session()
     try: yield
     finally:
         s = app.state.session
-        await s.stop_capture(); await s.orch.cancel(); await s.ai.close()
+        async with s.lock:
+            await s.stop_capture(); await s.orch.cancel(); await s.ai.close()
 
 app = FastAPI(lifespan=lifespan)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=['127.0.0.1','localhost','testserver'])
@@ -248,7 +290,7 @@ def decode_image(req):
 @app.post('/api/text')
 async def text(req: TextRequest):
     s = app.state.session
-    if not s.accepting: raise HTTPException(409,'Начните сессию')
+    if not s.recording(): raise HTTPException(409,'Начните сессию')
     if not req.text.strip(): raise HTTPException(400,'Пустой текст')
     await s.incoming.put((req.text,req.source))
     return {'ok':True}
@@ -256,7 +298,7 @@ async def text(req: TextRequest):
 @app.post('/api/capture')
 async def capture(req:CaptureRequest):
     s=app.state.session
-    if not s.accepting: raise HTTPException(409,'Нет активной записи')
+    if not s.recording(): raise HTTPException(409,'Нет активной записи')
     if req.enabled and s.tracker is None:
         from src.utils.screens.slide_tracker import SlideTracker
         s.tracker=SlideTracker()
@@ -283,6 +325,29 @@ async def folder(req:FolderRequest):
         if not path.is_absolute() or not path.is_dir(): raise HTTPException(400,'Нужен абсолютный путь к существующей папке')
         s.storage = ConspectStorage(path)
         return {'path':str(s.storage.base_dir)}
+
+class ProfileRequest(BaseModel):
+    surname: str = Field(max_length=120)
+    first_name: str = Field(max_length=120)
+    nickname: str = Field(max_length=120)
+
+@app.get('/api/profile')
+async def get_profile():
+    return user_profile.current()
+
+@app.post('/api/profile')
+async def set_profile(req: ProfileRequest):
+    return user_profile.save(req.surname, req.first_name, req.nickname)
+
+@app.delete('/api/conspects/{name}')
+async def delete_note(name: str):
+    s = app.state.session
+    async with s.lock:
+        if s.orch.state != AppState.IDLE: raise HTTPException(409, 'Сначала завершите запись')
+        try: s.storage.delete(name)
+        except (FileNotFoundError, ValueError): raise HTTPException(404, 'Конспект не найден')
+        except OSError: raise HTTPException(409, 'Не удалось удалить папку конспекта')
+        return {'ok': True}
 
 @app.get('/api/conspects')
 async def notes(): return app.state.session.storage.list_all()
@@ -338,11 +403,10 @@ async def ws_endpoint(ws:WebSocket):
                         if s.orch.state==AppState.IDLE: raise ValueError('Нет активной лекции')
                         await s.save(str(data.get('title') or '')[:120],str(data.get('topic') or '')[:120])
                     elif cmd=='cancel':
-                        await s.stop_capture();await s.orch.cancel();s.save_id=None
-                    elif cmd=='continue': await s.orch.continue_conspecting()
+                        await s.cancel()
                     else: raise ValueError('Неизвестная команда')
             except Exception as e:
                 log.exception('Command failed')
-                await ws.send_json({'type':'error','message':str(e) if isinstance(e,(ValueError,RuntimeError)) else 'Ошибка операции; исходную запись можно найти в папке конспектов, если сохранение уже началось'})
+                await ws.send_json({'type':'error','message':str(e) if isinstance(e,(ValueError,RuntimeError)) else 'Операция не завершена. Проверьте доступ к папке и повторите попытку.'})
     except WebSocketDisconnect: pass
     finally: s.clients.discard(ws)
