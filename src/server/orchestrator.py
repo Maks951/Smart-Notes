@@ -10,6 +10,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass, asdict
 from enum import Enum, auto
+from src.llm.client import LLMError
 from src.server.text_processing import parse_normalised, edit_prompt, plausible_edit, chunks
 from src.utils.audio.promt import content as NORMALISE_PROMPT
 
@@ -25,6 +26,9 @@ class AppState(Enum):
     STOPPED = auto()
     FINALIZING = auto()
     DONE = auto()
+
+class NormalizationError(RuntimeError):
+    pass
 
 @dataclass
 class NotePart:
@@ -130,6 +134,9 @@ class Orchestrator:
                 break
             except asyncio.TimeoutError: pass
             try: await operation()
+            except NormalizationError as error:
+                log.warning('Speech normalization failed: %s', error)
+                await self._emit('warning', str(error) + ' Реплики остались в очереди.')
             except asyncio.CancelledError: raise
             except Exception:
                 log.exception('Periodic operation failed')
@@ -181,19 +188,22 @@ class Orchestrator:
         # Long pasted fragments retain the former 10,000-character batching policy.
         local_tail = ''
         new_blocks, questions = [], []
-        try:
-            for part in chunks(source):
-                prompt = '[TASK:normalise]\n' + NORMALISE_PROMPT + '\nDATA_JSON:\n' + json.dumps(
-                    {'source': ' '.join(filter(None, [local_tail, part])), 'final': final}, ensure_ascii=False)
-                result = parse_normalised(await self.ai.chat(prompt))
-                if result.left: new_blocks.append(result.left)
-                for text, question in result.utterances:
-                    new_blocks.append(text)
-                    if question: questions.append(text)
-                local_tail = result.right
-        except asyncio.CancelledError: raise
-        except Exception:
-            raise RuntimeError('Не удалось нормализовать речь. Реплики остались в очереди для повтора.')
+        for part in chunks(source):
+            prompt = '[TASK:normalise]\n' + NORMALISE_PROMPT + '\nDATA_JSON:\n' + json.dumps(
+                {'source': ' '.join(filter(None, [local_tail, part])), 'final': final}, ensure_ascii=False)
+            try:
+                reply = await self.ai.chat(prompt)
+            except LLMError as error:
+                raise NormalizationError(str(error)) from error
+            try:
+                result = parse_normalised(reply)
+            except ValueError as error:
+                raise NormalizationError('GigaChat вернул некорректный JSON при обработке речи.') from error
+            if result.left: new_blocks.append(result.left)
+            for text, question in result.utterances:
+                new_blocks.append(text)
+                if question: questions.append(text)
+            local_tail = result.right
         for index, text in enumerate(new_blocks):
             self._add_block(text, 'audio', last_at if self.tail and index else at)
         self.tail, self.tail_at = local_tail, last_at if new_blocks else at
@@ -322,5 +332,16 @@ class Orchestrator:
         self.qa_pairs.clear(); self.slides.clear(); self.tail = ''
         self._block_id = 0
         self._set_state(AppState.IDLE)
+
+    def restore_stopped(self, draft):
+        self.raw_entries = draft.raw_entries
+        self.blocks = draft.blocks
+        self.parts = draft.parts
+        self.pending = draft.pending
+        self.tail, self.tail_at = draft.tail, draft.tail_at
+        self.slides = draft.slides
+        self.qa_pairs = draft.pairs
+        self._block_id = max((block['id'] for block in self.blocks), default=0)
+        self._set_state(AppState.STOPPED)
 
     async def reset(self): await self.cancel()

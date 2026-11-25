@@ -4,12 +4,38 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
 import time
 import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
+
+def electron_executable(check_only):
+    package = ROOT / 'src/static/node_modules/electron'
+    installer = package / 'install.js'
+    if not installer.is_file():
+        raise SystemExit('Run npm ci --prefix src/static --include=dev first; or use --web')
+    binary = ('electron.exe' if os.name == 'nt' else
+              'Electron.app/Contents/MacOS/Electron' if sys.platform == 'darwin' else 'electron')
+    executable = package / 'dist' / binary
+    if executable.is_file():
+        return executable
+    node = shutil.which('node')
+    if node is None:
+        raise SystemExit('Install Node.js 22.12+ and reopen the terminal; or use --web')
+    if check_only:
+        print('Electron executable will be downloaded on first desktop launch.')
+        return executable
+    print('Downloading Electron executable for the first desktop launch…', flush=True)
+    try:
+        subprocess.run([node, str(installer)], cwd=ROOT, check=True, timeout=180)
+    except (OSError, subprocess.SubprocessError):
+        raise SystemExit('Electron download failed. Check network access and retry, or use --web.') from None
+    if not executable.is_file():
+        raise SystemExit('Electron installer did not create the expected executable. Check its download settings.')
+    return executable
 
 def main():
     parser = argparse.ArgumentParser()
@@ -33,16 +59,16 @@ def main():
     if os.getenv('CAPTURE_SCREEN','false').lower()=='true':
         missing=[n for n in ['PIL','numpy'] if importlib.util.find_spec(n) is None]
         if missing: raise SystemExit('Install requirements-capture.txt: '+', '.join(missing))
-    electron=ROOT/'src/static/node_modules/electron/dist'/('electron.exe' if os.name=='nt' else 'Electron.app/Contents/MacOS/Electron' if sys.platform=='darwin' else 'electron')
-    if not args.web and not electron.is_file():
-        raise SystemExit('Run npm ci --prefix src/static first; or use --web')
     if args.check:
+        if not args.web:
+            electron_executable(check_only=True)
         print('Dependencies and configuration OK (devices and provider not contacted)'); return
     with socket.socket() as sock:
         try: sock.bind(('127.0.0.1',8000))
         except OSError: raise SystemExit('Port 8000 is already in use. Stop the existing process.')
     processes=[]
     try:
+        electron = None if args.web else electron_executable(check_only=False)
         backend=subprocess.Popen([sys.executable,'-m','src.main'],cwd=ROOT)
         processes.append(backend)
         for _ in range(120):
@@ -53,7 +79,7 @@ def main():
             except OSError: pass
             time.sleep(.25)
         else: raise RuntimeError('Backend readiness timeout')
-        if not args.web:
+        if electron is not None:
             processes.append(subprocess.Popen([str(electron),str(ROOT/'src/static')],cwd=ROOT))
         print('Smart Notes: http://127.0.0.1:8000 ; Ctrl+C to stop')
         while all(p.poll() is None for p in processes): time.sleep(.25)

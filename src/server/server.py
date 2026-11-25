@@ -5,6 +5,7 @@ import time
 import importlib.util
 import logging
 import os
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
@@ -13,10 +14,11 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel, Field
+from typing_extensions import TypedDict
 from src.config import DEFAULT_DIR
 from src.llm.client import LLMClient
-from src.server.orchestrator import Orchestrator, AppState
-from src.server.conspect_storage import ConspectStorage
+from src.server.orchestrator import AppState, NormalizationError, NotePart, Orchestrator, QAPair
+from src.server.conspect_storage import ConspectStorage, atomic_write
 from src.server.note_builder import NoteBuilder
 from src.server import user_profile
 from src.utils.screens.vision_processor import VisionProcessor
@@ -27,6 +29,33 @@ ALLOWED_ORIGINS = {'http://127.0.0.1:8000', 'http://localhost:8000'}
 
 MAX_LECTURE_SECONDS = 7200
 MAX_SLIDES = 50
+
+class DraftEntry(TypedDict):
+    text: str
+    source: Literal['audio', 'manual']
+    at: float
+
+class DraftBlock(DraftEntry):
+    id: int
+
+class DraftSlide(TypedDict):
+    id: int
+    title: str
+    description: str
+    status: Literal['ready', 'error']
+
+class LectureDraft(BaseModel):
+    id: str = Field(pattern=r'^[0-9a-f]{32}$')
+    title: str
+    topic: str
+    raw_entries: list[str]
+    blocks: list[DraftBlock]
+    parts: list[NotePart]
+    pending: list[DraftEntry]
+    tail: str
+    tail_at: float
+    slides: list[DraftSlide]
+    pairs: list[QAPair]
 
 class Session:
     def __init__(self):
@@ -46,15 +75,72 @@ class Session:
         self.deadline = 0.0
         self.prepared = None
         self.save_id = None
+        self.draft_id = None
+        self.save_title = self.save_topic = ''
         self.capture_audio = False
         self.source_name = ''
         self.screen_enabled = False
+        self.restore_draft()
         self.orch.on_state_change(lambda old,new: self.broadcast({'type':'state','state':self.ui_state()}))
         self.orch.on_note_update(lambda data: self.broadcast({'type':'note_update', **data}))
         self.orch.on_qa_update(lambda pairs: self.broadcast({'type':'qa','pairs':pairs}))
         self.orch.on_warning(self.notice)
 
     def ui_state(self): return 'SAVING' if self.saving else self.orch.state.name
+
+    def snapshot(self):
+        return {'type':'snapshot', 'state':self.ui_state(), **self.orch.snapshot(),
+                'slides':self.orch.slides, 'pairs':[vars(p) for p in self.orch.qa_pairs],
+                'audio':self.capture_audio, 'screen':self.screen_enabled, 'source_name':self.source_name,
+                'save_title':self.save_title, 'save_topic':self.save_topic}
+
+    def restore_draft(self):
+        path = self.storage.draft_path
+        try:
+            if path.is_symlink():
+                raise OSError('Recovery draft must be a local file')
+            draft = LectureDraft.model_validate_json(path.read_bytes())
+            if self.storage.bundle(draft.id).is_dir():
+                # The full note was already published before a previous shutdown.
+                self.storage.metadata(draft.id)
+                self.draft_id = draft.id
+                self.remove_saved_draft()
+                return
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError):
+            log.warning('Could not restore lecture draft in %s', self.storage.base_dir)
+            return
+        self.draft_id = draft.id
+        self.save_title, self.save_topic = draft.title, draft.topic
+        self.orch.restore_stopped(draft)
+
+    def write_draft(self):
+        path = self.storage.draft_path
+        if path.is_symlink():
+            raise OSError('Recovery draft must be a local file')
+        if path.exists() and self.draft_id is None:
+            previous = LectureDraft.model_validate_json(path.read_bytes())
+            # A stale draft is safe to replace only if its full note is already on disk.
+            self.storage.metadata(previous.id)
+        o = self.orch
+        draft = LectureDraft(id=self.draft_id or uuid.uuid4().hex,
+                             title=self.save_title, topic=self.save_topic,
+                             raw_entries=o.raw_entries, blocks=o.blocks, parts=o.parts,
+                             pending=o.pending, tail=o.tail, tail_at=o.tail_at,
+                             slides=o.slides, pairs=o.qa_pairs)
+        atomic_write(path, draft.model_dump_json())
+        self.draft_id = draft.id
+
+    def remove_saved_draft(self):
+        if self.draft_id is None:
+            return
+        try:
+            self.storage.draft_path.unlink(missing_ok=True)
+        except OSError:
+            # Restoration also checks the final ID, so a stale draft cannot create a second note.
+            log.warning('Could not remove the draft of published note %s', self.draft_id)
+        self.draft_id = None
 
     def recording(self):
         return self.accepting and time.monotonic() < self.deadline
@@ -97,6 +183,7 @@ class Session:
         if audio and os.name != 'nt': raise ValueError('Системный звук поддерживается на Windows')
         await self.orch.reset()
         self.save_id = None
+        self.save_title = self.save_topic = ''
         self.prepared = None
         self.capture_audio = audio
         self.screen_enabled = screen
@@ -154,6 +241,9 @@ class Session:
 
     async def cancel(self):
         await self.stop_capture()
+        if self.draft_id is not None:
+            self.storage.draft_path.unlink(missing_ok=True)
+            self.draft_id = None
         await self.orch.cancel()
         self.save_id = None
         self.prepared = None
@@ -201,13 +291,27 @@ class Session:
             await self.broadcast({'type':'slide','slide':dict(slide)})
             return {'status':slide['status']}
 
-    async def save(self, title='', topic=''):
+    async def save(self, title=None, topic=None):
+        if title is not None:
+            self.save_title = title
+        if topic is not None:
+            self.save_topic = topic
         self.saving = True
         self.accepting = False
         await self.broadcast({'type':'state','state':'SAVING'})
         try:
+            await self.notice('Останавливаем запись и завершаем обработку принятого слайда…')
             await self.stop_capture()
-            body = await self.orch.finalize()
+            await self.notice('Обрабатываем оставшиеся реплики и ждём ответы на вопросы…')
+            try:
+                body = await self.orch.finalize()
+            except NormalizationError as error:
+                try:
+                    self.write_draft()
+                except (OSError, ValueError) as write_error:
+                    log.warning('Could not write lecture draft: %s', type(write_error).__name__)
+                    raise RuntimeError(f'{error} Черновик остался в памяти. Проверьте доступ к папке и повторите сохранение.') from error
+                raise RuntimeError(f'{error} Черновик сохранён на диске. Повторите сохранение после восстановления GigaChat.') from error
             if not body.strip() and not self.orch.slides:
                 await self.orch.cancel()
                 raise ValueError('Нет текста или слайдов для сохранения. Можно начать новую запись.')
@@ -215,9 +319,11 @@ class Session:
             if self.prepared is None:
                 await self.notice('Обработка завершена. Готовим полный конспект…')
                 self.prepared = await builder.prepare(body, self.orch.parts, self.orch.transcript(),
-                                                      self.orch.slides, self.orch.qa_pairs, title, topic)
+                                                      self.orch.slides, self.orch.qa_pairs,
+                                                      self.save_title, self.save_topic)
             if self.save_id is None:
-                self.save_id = self.storage.create(**self.prepared)
+                self.save_id = self.storage.create(**self.prepared, name=self.draft_id)
+                self.remove_saved_draft()
             await builder.variants(self.save_id)
             meta = self.storage.metadata(self.save_id)
             result = {'id':self.save_id,'content':self.storage.read(self.save_id),'title':meta['title'],'meta':meta}
@@ -324,6 +430,9 @@ async def folder(req:FolderRequest):
         path = Path(req.path).expanduser()
         if not path.is_absolute() or not path.is_dir(): raise HTTPException(400,'Нужен абсолютный путь к существующей папке')
         s.storage = ConspectStorage(path)
+        s.restore_draft()
+        if s.orch.state == AppState.STOPPED:
+            await s.broadcast(s.snapshot())
         return {'path':str(s.storage.base_dir)}
 
 class ProfileRequest(BaseModel):
@@ -385,9 +494,7 @@ async def ws_endpoint(ws:WebSocket):
         await ws.close(code=1008); return
     s=app.state.session
     await ws.accept();s.clients.add(ws)
-    await ws.send_json({'type':'snapshot','state':s.ui_state(),**s.orch.snapshot(),
-                       'slides':s.orch.slides,'pairs':[vars(p) for p in s.orch.qa_pairs],
-                       'audio':s.capture_audio,'screen':s.screen_enabled,'source_name':s.source_name})
+    await ws.send_json(s.snapshot())
     try:
         while True:
             data=await ws.receive_json()
@@ -401,7 +508,9 @@ async def ws_endpoint(ws:WebSocket):
                         await s.start(audio, data.get('screen') is True, str(data.get('source_name') or '')[:300])
                     elif cmd=='save':
                         if s.orch.state==AppState.IDLE: raise ValueError('Нет активной лекции')
-                        await s.save(str(data.get('title') or '')[:120],str(data.get('topic') or '')[:120])
+                        title = str(data.get('title') or '')[:120] if 'title' in data else None
+                        topic = str(data.get('topic') or '')[:120] if 'topic' in data else None
+                        await s.save(title, topic)
                     elif cmd=='cancel':
                         await s.cancel()
                     else: raise ValueError('Неизвестная команда')

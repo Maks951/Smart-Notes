@@ -3,7 +3,7 @@ let ws, health, currentState='IDLE', notes=[], activeNote=null, slides=[], pairs
 let selectedSource=null, previewSource=null, captureEnabled=false, frameBusy=false, captureEpoch=0, previewEpoch=0;
 const frameTasks=new Set();
 let localBusy=false, readVersion=0, slideRenderKey='', connected=false;
-const labels={IDLE:'Готово к работе',CONSPECTING:'Запись продолжается',FINALIZING:'Завершение записи',STOPPED:'Запись остановлена · повторите сохранение',DONE:'Готово к сохранению',SAVING:'Сохранение конспекта'};
+const labels={IDLE:'Готово к работе',CONSPECTING:'Запись продолжается',FINALIZING:'Завершение записи',STOPPED:'Черновик лекции · повторите сохранение',DONE:'Готово к сохранению',SAVING:'Сохранение конспекта'};
 function toast(text){$('toast').textContent=text;$('toast').hidden=false;clearTimeout(toast.timer);toast.timer=setTimeout(()=>$('toast').hidden=true,8000);}
 function show(screen){document.querySelectorAll('.screen').forEach(e=>e.classList.toggle('active',e.id===screen+'-screen'));$('breadcrumb').textContent='Smart Notes / '+({home:'Главная',record:'Текущая лекция',view:'Мои конспекты'}[screen]);}
 async function api(path,body,method=body===undefined?'GET':'POST'){const r=await fetch(path,body===undefined?{method}:{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const data=await r.json();if(!r.ok)throw new Error(typeof data.detail==='string'?data.detail:JSON.stringify(data.detail));return data;}
@@ -152,6 +152,9 @@ function connect(){
       const m=JSON.parse(event.data);
       if(m.type==='snapshot'){
         setState(m.state);renderLive(m);slides=m.slides||[];pairs=m.pairs||[];renderSlides();renderQuestions();
+        if(m.state==='STOPPED'||m.state==='DONE'){
+          $('note-title').value=m.save_title||'';$('note-topic').value=m.save_topic||'';
+        }
         if(m.screen && !selectedSource){$('source-status').textContent='Для продолжения захвата выбери окно заново';}
       }
       if(m.type==='state'){setState(m.state);if(m.state==='SAVING')$('save-modal').close();}
@@ -187,12 +190,13 @@ $('consent-accept').onclick=()=>{
     const screen=$('capture-screen').checked;
     if(screen&&!selectedSource)return toast('Сначала выбери окно лекции');
     slides=[];pairs=[];selectedSlide=0;renderSlides(true);renderQuestions();renderLive({});$('save-progress').textContent='';
+    $('note-title').value='';$('note-topic').value='';
     send('start',{audio:$('capture-audio').checked,screen,source_name:selectedSource?.name||''});
     $('consent-modal').close();
   }catch(e){toast(e.message);}
 };
 $('cancel-button').onclick=()=>{if(confirm('Отменить текущую лекцию? Несохранённые данные будут удалены.')){try{captureEnabled=false;captureEpoch++;send('cancel');}catch(e){toast(e.message);}}};
-$('save-button').onclick=()=>{$('note-title').value='';$('note-topic').value='';$('save-confirm').disabled=false;$('save-modal').showModal();};
+$('save-button').onclick=()=>{$('save-confirm').disabled=false;$('save-modal').showModal();};
 $('save-cancel').onclick=()=>$('save-modal').close();
 $('save-confirm').onclick=async()=>{
   $('save-confirm').disabled=true;

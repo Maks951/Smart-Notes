@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from fastapi.testclient import TestClient
 
+from src.llm.client import LLMError
 from src.server import server, user_profile
 from src.server.orchestrator import AppState, FORMAT_CHARS, MAX_QUESTIONS
 from tests.test_v2 import ScriptAI
@@ -66,14 +67,29 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         await s.start(audio=False)
         await s.incoming.put(('Новая речь.', 'audio'))
         s.ai.replies = ['invalid json']
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, 'JSON.*Черновик сохранён на диске'):
             await s.save()
         self.assertEqual(s.orch.state, AppState.STOPPED)
+        self.assertTrue(s.storage.draft_path.is_file())
         self.assertEqual(s.storage.list_all(), [])
         with self.assertRaises(ValueError): await s.start(audio=False)
         result = await s.save()
         self.assertIn('Новая речь.', result['content'])
         self.assertEqual(len(s.storage.list_all()), 1)
+        self.assertFalse(s.storage.draft_path.exists())
+
+    async def test_write_failure_keeps_draft_in_memory(self):
+        s = self.session
+        await s.start(audio=False)
+        await s.incoming.put(('Новая речь.', 'audio'))
+        s.ai.replies = ['invalid json']
+        with patch.object(server, 'atomic_write', side_effect=PermissionError('read-only')):
+            with self.assertRaisesRegex(RuntimeError, 'Черновик остался в памяти'):
+                await s.save()
+        self.assertEqual(s.orch.state, AppState.STOPPED)
+        self.assertFalse(s.storage.draft_path.exists())
+        result = await s.save()
+        self.assertIn('Новая речь.', result['content'])
 
     async def test_session_publishes_processed_text_and_reviews_only_voice(self):
         s = self.session
@@ -160,6 +176,66 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class LibraryTests(unittest.TestCase):
+    def test_unauthorized_save_restores_draft_over_websocket_after_restart(self):
+        origin = 'http://127.0.0.1:8000'
+
+        def receive_until(ws, kind):
+            while True:
+                message = ws.receive_json()
+                if message['type'] in (kind, 'error'):
+                    return message
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(server, 'DEFAULT_DIR', Path(tmp) / 'default'), \
+             patch.object(user_profile, 'PROFILE_PATH', Path(tmp) / 'profile.json'):
+            chosen_folder = Path(tmp) / 'chosen'
+            chosen_folder.mkdir()
+            ai = ScriptAI([LLMError('Авторизация GigaChat: HTTP 401')])
+            with patch.object(server, 'LLMClient', return_value=ai), TestClient(server.app) as client:
+                self.assertEqual(client.post('/api/set-folder', json={'path': str(chosen_folder)}).status_code, 200)
+                with client.websocket_connect('/ws', headers={'origin': origin}) as ws:
+                    ws.receive_json()
+                    ws.send_json({'command': 'start', 'audio': False})
+                    self.assertEqual(receive_until(ws, 'started')['type'], 'started')
+                    client.post('/api/text', json={'text': 'Моя запись', 'source': 'manual'}).raise_for_status()
+                    client.post('/api/text', json={'text': 'Черновая реплика.', 'source': 'audio'}).raise_for_status()
+                    ws.send_json({'command': 'save', 'title': 'Матрицы', 'topic': 'Математика'})
+                    error = receive_until(ws, 'error')
+                    self.assertIn('HTTP 401', error['message'])
+                    self.assertIn('Черновик сохранён на диске', error['message'])
+                self.assertEqual(client.get('/api/conspects').json(), [])
+                draft_path = server.app.state.session.storage.draft_path
+                saved_draft = draft_path.read_text(encoding='utf-8')
+
+            processed = json.dumps({'num_normalised': 1, 'normalised': {'Готовая реплика.': False}, 'leftover': None})
+            with patch.object(server, 'LLMClient', return_value=ScriptAI([processed])), TestClient(server.app) as client:
+                with client.websocket_connect('/ws', headers={'origin': origin}) as ws:
+                    self.assertEqual(ws.receive_json()['state'], 'IDLE')
+                    self.assertEqual(client.post('/api/set-folder', json={'path': str(chosen_folder)}).status_code, 200)
+                    restored = receive_until(ws, 'snapshot')
+                    self.assertEqual(restored['state'], 'STOPPED')
+                    self.assertEqual(restored['save_title'], 'Матрицы')
+                    self.assertIn('Моя запись', restored['text'])
+                    self.assertIn('Черновая реплика.', restored['draft'][0]['text'])
+                    ws.send_json({'command': 'save'})
+                    saved = receive_until(ws, 'saved')
+                    self.assertEqual(saved['title'], 'Матрицы')
+                    self.assertEqual(saved['meta']['topic'], 'Математика')
+                    self.assertIn('Готовая реплика.', saved['content'])
+                    self.assertIn('Моя запись', saved['content'])
+                    self.assertNotIn('Черновая реплика.', saved['content'])
+                self.assertFalse(draft_path.exists())
+                self.assertEqual(saved['id'], json.loads(saved_draft)['id'])
+
+            # Simulate interruption between publishing the full note and removing the draft.
+            draft_path.write_text(saved_draft, encoding='utf-8')
+            with patch.object(server, 'DEFAULT_DIR', chosen_folder), \
+                 patch.object(server, 'LLMClient', ScriptAI), TestClient(server.app) as client:
+                with client.websocket_connect('/ws', headers={'origin': origin}) as ws:
+                    self.assertEqual(ws.receive_json()['state'], 'IDLE')
+                self.assertFalse(draft_path.exists())
+                self.assertEqual(len(client.get('/api/conspects').json()), 1)
+
     def test_profile_restart_delete_and_personal_markdown(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(server,'LLMClient',ScriptAI), \
              patch.object(server,'DEFAULT_DIR',Path(tmp)/'notes'), \

@@ -31,6 +31,7 @@ class ConspectStorage:
     def __init__(self, base_dir):
         self.base_dir = Path(base_dir).resolve()
         self.base_dir.mkdir(parents=True, exist_ok=True)
+        self.draft_path = self.base_dir / '.smart-notes-draft.json'
 
     def bundle(self, name):
         if not re.fullmatch(r'[0-9a-f]{32}', name):
@@ -57,8 +58,9 @@ class ConspectStorage:
             lines.append(f'- {label}: {value}')
         return '\n'.join(lines) + '\n\n' + PERSONAL_HEADING + '\n' + meta.get('additions', '\n')
 
-    def create(self, full, title='Лекция', topic='Без темы', review='not_applicable'):
-        name = uuid.uuid4().hex
+    def create(self, full, title='Лекция', topic='Без темы', review='not_applicable', *, name=None):
+        name = uuid.uuid4().hex if name is None else name
+        destination = self.bundle(name)
         meta = dict(title=clean_label(title, 'Лекция'), topic=clean_label(topic, 'Без темы'),
                     created_at=datetime.now().isoformat(timespec='seconds'), status='processing', review=review)
         # The library only sees a note once both required files exist.
@@ -67,7 +69,7 @@ class ConspectStorage:
             staged.mkdir()
             atomic_write(staged / 'full.md', full)
             atomic_write(staged / 'metadata.md', self._meta_text(meta))
-            staged.rename(self.bundle(name))
+            staged.rename(destination)
         return name
 
     def metadata(self, name):
