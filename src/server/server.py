@@ -5,6 +5,7 @@ import time
 import importlib.util
 import logging
 import os
+import queue
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -69,6 +70,8 @@ class Session:
         self.tracker = None
         self.incoming = asyncio.Queue()
         self.consumer = None
+        self.stt_inbox = None
+        self.cleanup_tasks = set()
         self.accepting = False
         self.saving = False
         self.deadline_task = None
@@ -164,8 +167,9 @@ class Session:
             except Exception: self.clients.discard(ws)
 
     async def consume(self):
+        incoming = self.incoming
         while True:
-            entry = await self.incoming.get()
+            entry = await incoming.get()
             try:
                 if entry is None: return
                 text, source = entry
@@ -173,7 +177,7 @@ class Session:
             except Exception:
                 log.exception('Transcript intake failed')
                 await self.notice('Ошибка приёма текста; проверьте журнал')
-            finally: self.incoming.task_done()
+            finally: incoming.task_done()
 
     async def start(self, audio=None, screen=False, source_name=''):
         if self.accepting or self.orch.state != AppState.IDLE:
@@ -192,6 +196,8 @@ class Session:
             from src.utils.screens.slide_tracker import SlideTracker
             self.tracker = SlideTracker()
         else: self.tracker = None
+        self.incoming = asyncio.Queue()
+        self.slide_lock = asyncio.Lock()
         self.orch.start()
         self.consumer = asyncio.create_task(self.consume())
         self.accepting = True
@@ -202,7 +208,13 @@ class Session:
                 from src.utils.audio.stt_engine import STTEngine
                 from src.utils.audio.audio_capture import SystemAudioCapture
                 loop = asyncio.get_running_loop()
-                self.stt = STTEngine(on_text=lambda text: loop.call_soon_threadsafe(self.incoming.put_nowait,(text,'audio')),
+                if self.cleanup_tasks:
+                    await asyncio.gather(*tuple(self.cleanup_tasks))
+                self.stt_inbox = inbox = queue.SimpleQueue()
+                def recognized(text):
+                    inbox.put(text)
+                    loop.call_soon_threadsafe(self._drain_stt, inbox)
+                self.stt = STTEngine(on_text=recognized,
                                      model_size=os.getenv('WHISPER_MODEL','small'))
                 stt, cutoff = self.stt, self.deadline
                 def feed_audio(chunk):
@@ -219,77 +231,118 @@ class Session:
             await self.orch.cancel()
             raise
 
-    async def stop_capture(self):
+    def _drain_stt(self, inbox):
+        if inbox is not self.stt_inbox:
+            return
+        while True:
+            try:
+                self.incoming.put_nowait((inbox.get_nowait(), 'audio'))
+            except queue.Empty:
+                return
+
+    async def stop_capture(self, *, keep_text=False):
         self.accepting = False
         timer, self.deadline_task = self.deadline_task, None
         if timer and timer is not asyncio.current_task():
             timer.cancel()
-            await asyncio.gather(timer, return_exceptions=True)
-        if self.audio:
-            await asyncio.to_thread(self.audio.stop); self.audio = None
-        if self.stt:
-            await asyncio.to_thread(self.stt.stop)
-            if self.stt.last_error: await self.notice('Некоторые аудиофрагменты не распознаны')
-            self.stt = None
-        await asyncio.sleep(0)
+        if self.stt_inbox is not None:
+            if keep_text:
+                self._drain_stt(self.stt_inbox)
+            self.stt_inbox = None
         if self.consumer:
-            await self.incoming.put(None)
-            await self.consumer
+            self.consumer.cancel()
             self.consumer = None
-        # A slide already accepted by the API finishes before save/cancel.
-        async with self.slide_lock: pass
+        while not self.incoming.empty():
+            entry = self.incoming.get_nowait()
+            if keep_text and entry is not None:
+                self.orch.receive_text(*entry)
+            self.incoming.task_done()
+        audio, stt = self.audio, self.stt
+        self.audio = self.stt = None
+        if stt:
+            stt.request_abort()
+        for device in (audio, stt):
+            if device:
+                task = asyncio.create_task(asyncio.to_thread(device.stop))
+                self.cleanup_tasks.add(task)
+                task.add_done_callback(self.cleanup_tasks.discard)
+                task.add_done_callback(self.orch._observe)
 
     async def cancel(self):
         await self.stop_capture()
+        await self.orch.cancel()
         if self.draft_id is not None:
             self.storage.draft_path.unlink(missing_ok=True)
             self.draft_id = None
-        await self.orch.cancel()
         self.save_id = None
         self.prepared = None
 
     async def accept_slide(self, image, source):
         if not self.recording() or not self.screen_enabled: raise ValueError('Захват слайдов не включён')
         if self.slide_lock.locked(): return {'status':'busy'}
-        async with self.slide_lock:
-            if not self.accepting: return {'status':'stopped'}
-            if len(self.orch.slides) >= MAX_SLIDES: return {'status': 'limit'}
-            status, known, signature = await asyncio.to_thread(self.tracker.inspect, image, source)
-            if status != 'new': return {'status':status,'slide_id':known}
-            slide_id = len(self.orch.slides)+1
-            slide = {'id':slide_id,'title':f'Слайд {slide_id}','description':'','status':'processing'}
-            self.orch.slides.append(slide)
-            # Remember even failures: unchanged frames must not trigger an expensive retry loop.
-            self.tracker.remember(signature, slide_id)
-            await self.broadcast({'type':'slide','slide':dict(slide)})
-            try:
-                slide['description'] = await VisionProcessor(self.ai).describe_slide(image)
-                heading = next((line.lstrip('# ').strip() for line in slide['description'].splitlines() if line.strip()), '')
-                slide['title'] = heading[:100] or slide['title']
-                slide['status'] = 'ready'
-            except Exception:
-                log.exception('Slide description failed')
-                slide.update(status='error',description='Описание не получено. Чтобы повторить, откройте этот слайд и нажмите «Повторить описание».')
-            await self.broadcast({'type':'slide','slide':dict(slide)})
-            return {'status':slide['status'], 'slide_id':slide_id}
+        return await self._run_slide(self._describe_new, image, source)
+
+    async def _run_slide(self, operation, *args):
+        generation = self.orch.generation
+        try:
+            with self.orch.live_operation():
+                async with self.slide_lock:
+                    self.orch.check_generation(generation)
+                    return await operation(generation, *args)
+        except asyncio.CancelledError:
+            if generation == self.orch.generation:
+                raise
+            return {'status': 'stopped'}
+
+    async def _describe_new(self, generation, image, source):
+        if not self.accepting: return {'status':'stopped'}
+        if len(self.orch.slides) >= MAX_SLIDES: return {'status': 'limit'}
+        status, known, signature = await asyncio.to_thread(self.tracker.inspect, image, source)
+        self.orch.check_generation(generation)
+        if status != 'new': return {'status':status,'slide_id':known}
+        slide_id = len(self.orch.slides)+1
+        slide = {'id':slide_id,'title':f'Слайд {slide_id}','description':'','status':'processing'}
+        self.orch.slides.append(slide)
+        # Remember even failures: unchanged frames must not trigger an expensive retry loop.
+        self.tracker.remember(signature, slide_id)
+        await self.broadcast({'type':'slide','slide':dict(slide)})
+        try:
+            description = await VisionProcessor(self.ai).describe_slide(image)
+            self.orch.check_generation(generation)
+            slide['description'] = description
+            heading = next((line.lstrip('# ').strip() for line in slide['description'].splitlines() if line.strip()), '')
+            slide['title'] = heading[:100] or slide['title']
+            slide['status'] = 'ready'
+        except Exception:
+            self.orch.check_generation(generation)
+            log.exception('Slide description failed')
+            slide.update(status='error',description='Описание не получено. Чтобы повторить, откройте этот слайд и нажмите «Повторить описание».')
+        await self.broadcast({'type':'slide','slide':dict(slide)})
+        return {'status':slide['status'], 'slide_id':slide_id}
 
     async def retry_slide(self, slide_id, image, source):
         if not self.recording(): raise ValueError('Повтор доступен во время записи')
-        async with self.slide_lock:
-            if not 1 <= slide_id <= len(self.orch.slides): raise ValueError('Слайд не найден')
-            slide = self.orch.slides[slide_id-1]
-            if slide['status'] != 'error': return {'status':slide['status']}
-            signature = await asyncio.to_thread(self.tracker.signature, image)
-            old = next(sig for sig, sid in self.tracker.known if sid==slide_id)
-            if not self.tracker.similar(old, signature): raise ValueError('В выбранном окне открыт другой слайд')
-            try:
-                slide['description'] = await VisionProcessor(self.ai).describe_slide(image)
-                slide['title'] = next((l.lstrip('# ').strip()[:100] for l in slide['description'].splitlines() if l.strip()),slide['title'])
-                slide['status'] = 'ready'
-            except Exception:
-                await self.notice('Повторная обработка слайда не удалась')
-            await self.broadcast({'type':'slide','slide':dict(slide)})
-            return {'status':slide['status']}
+        return await self._run_slide(self._describe_retry, slide_id, image, source)
+
+    async def _describe_retry(self, generation, slide_id, image, source):
+        if not 1 <= slide_id <= len(self.orch.slides): raise ValueError('Слайд не найден')
+        slide = self.orch.slides[slide_id-1]
+        if slide['status'] != 'error': return {'status':slide['status']}
+        signature = await asyncio.to_thread(self.tracker.signature, image)
+        self.orch.check_generation(generation)
+        old = next(sig for sig, sid in self.tracker.known if sid==slide_id)
+        if not self.tracker.similar(old, signature): raise ValueError('В выбранном окне открыт другой слайд')
+        try:
+            description = await VisionProcessor(self.ai).describe_slide(image)
+            self.orch.check_generation(generation)
+            slide['description'] = description
+            slide['title'] = next((l.lstrip('# ').strip()[:100] for l in slide['description'].splitlines() if l.strip()),slide['title'])
+            slide['status'] = 'ready'
+        except Exception:
+            self.orch.check_generation(generation)
+            await self.notice('Повторная обработка слайда не удалась')
+        await self.broadcast({'type':'slide','slide':dict(slide)})
+        return {'status':slide['status']}
 
     async def save(self, title=None, topic=None):
         if title is not None:
@@ -298,11 +351,9 @@ class Session:
             self.save_topic = topic
         self.saving = True
         self.accepting = False
-        await self.broadcast({'type':'state','state':'SAVING'})
         try:
-            await self.notice('Останавливаем запись и завершаем обработку принятого слайда…')
-            await self.stop_capture()
-            await self.notice('Обрабатываем оставшиеся реплики и ждём ответы на вопросы…')
+            await self.stop_capture(keep_text=True)
+            self.orch.slides[:] = [s for s in self.orch.slides if s['status'] == 'ready']
             try:
                 body = await self.orch.finalize()
             except NormalizationError as error:
@@ -312,8 +363,8 @@ class Session:
                     log.warning('Could not write lecture draft: %s', type(write_error).__name__)
                     raise RuntimeError(f'{error} Черновик остался в памяти. Проверьте доступ к папке и повторите сохранение.') from error
                 raise RuntimeError(f'{error} Черновик сохранён на диске. Повторите сохранение после восстановления GigaChat.') from error
-            if not body.strip() and not self.orch.slides:
-                await self.orch.cancel()
+            if not body.strip() and not self.orch.slides and not self.orch.qa_pairs:
+                await self.cancel()
                 raise ValueError('Нет текста или слайдов для сохранения. Можно начать новую запись.')
             builder = NoteBuilder(self.ai, self.storage, self.notice)
             if self.prepared is None:
@@ -344,7 +395,10 @@ async def lifespan(app):
     finally:
         s = app.state.session
         async with s.lock:
-            await s.stop_capture(); await s.orch.cancel(); await s.ai.close()
+            await s.stop_capture()
+            await s.orch.cancel()
+            await asyncio.gather(*s.cleanup_tasks, return_exceptions=True)
+            await s.ai.close()
 
 app = FastAPI(lifespan=lifespan)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=['127.0.0.1','localhost','testserver'])
@@ -510,6 +564,11 @@ async def ws_endpoint(ws:WebSocket):
                         if s.orch.state==AppState.IDLE: raise ValueError('Нет активной лекции')
                         title = str(data.get('title') or '')[:120] if 'title' in data else None
                         topic = str(data.get('topic') or '')[:120] if 'topic' in data else None
+                        manual = data.get('manual', '')
+                        if not isinstance(manual, str) or len(manual) > 20000:
+                            raise ValueError('Заметка должна содержать не более 20 000 символов')
+                        if manual.strip() and s.recording():
+                            s.incoming.put_nowait((manual, 'manual'))
                         await s.save(title, topic)
                     elif cmd=='cancel':
                         await s.cancel()

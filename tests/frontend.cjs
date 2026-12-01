@@ -44,6 +44,9 @@ for(const file of ['vendor/marked.umd.js','vendor/purify.min.js','vendor/katex.m
  $('transcript').value='Моя важная заметка';await $('send-text').onclick();
  assert(requests.some(([p,o])=>p==='/api/text'&&JSON.parse(o.body).source==='manual'));
  assert.equal($('transcript').value,'');
+ await ws.emit({type:'qa',pairs:[{question:'А почему так?',answer:'',status:'pending'}]});
+ assert.equal($('question-area').querySelectorAll('article').length,0);
+ assert.equal($('question-count').textContent,'0 / 100');
  await ws.emit({type:'qa',pairs:[{question:'Вопрос?',answer:'## Ответ\n\n'+('Длинное объяснение. '.repeat(300)),status:'ready'}]});
  assert($('question-area').querySelector('h2'));assert.equal($('record-status').textContent,'Запись продолжается');
  $('question-area').querySelector('button').click();assert($('answer-modal').open);$('answer-close').click();assert(!$('answer-modal').open);
@@ -81,6 +84,23 @@ for(const file of ['vendor/marked.umd.js','vendor/purify.min.js','vendor/katex.m
  assert.equal(frameCalls,1);assert(!$('source-preview').hidden);assert(!$('source-confirm').disabled);
  assert(!requests.some(([p])=>p==='/api/slide'));
  await $('source-confirm').onclick();assert.equal($('chosen-source').textContent,'PowerPoint');
+ // A slow frame must not delay the save command or late-send the frame into a new session.
+ await ws.emit({type:'state',state:'CONSPECTING'});
+ let resolveFrame;
+ w.electronAPI.captureFrame=()=>new Promise(resolve=>{resolveFrame=resolve;});
+ let scheduled;
+ const setTimer=w.setTimeout;
+ w.setTimeout=(handler,ms,...rest)=>ms===2000?(scheduled=handler):setTimer(handler,ms,...rest);
+ await ws.emit({type:'started',audio:false,screen:true});
+ assert(scheduled);const frame=scheduled();
+ w.setTimeout=setTimer;
+ $('transcript').value='Последняя пометка';
+ await $('save-confirm').onclick();
+ const save=requests.find(([p,o])=>p==='ws' && o.command==='save');
+ assert(save);assert.equal(save[1].manual,'Последняя пометка');
+ resolveFrame({id:'window:7:0',name:'PowerPoint',image:'late'});
+ await frame;
+ assert(!requests.some(([p])=>p==='/api/slide'));
  console.log('PASS: Markdown/table/math/XSS, instant draft, manual notes, independent Q&A, slide selection, scroll retention, library categories, read-only variants, local preview');
  dom.window.close();
  // Main-process IPC contract: self windows excluded, only listed ids capturable, no whole-screen fallback.

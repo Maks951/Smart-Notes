@@ -79,9 +79,9 @@ class LLMClient:
             if image:
                 return '[OFFLINE MOCK: описание изображения не выполнялось]'
             return self._mock(prompt)
-        async with self.requests:
-            file_id = None
-            try:
+        file_id = None
+        try:
+            async with self.requests:
                 message = {'role': 'user', 'content': prompt}
                 if image:
                     png = image.startswith(b'\x89PNG')
@@ -102,12 +102,19 @@ class LLMClient:
                     return content
                 except (KeyError, IndexError, TypeError, ValueError) as e:
                     raise LLMError('Пустой, оборванный или некорректный ответ модели') from e
-            finally:
-                if file_id:
-                    try:
-                        await self._request('POST', '/files/' + file_id + '/delete')
-                    except Exception:
-                        logging.warning('Не удалось удалить временный файл провайдера')
+        finally:
+            if file_id:
+                try:
+                    await self._request('POST', '/files/' + file_id + '/delete')
+                except Exception:
+                    logging.warning('Не удалось удалить временный файл провайдера')
+
+    @staticmethod
+    def _mock_speech(text):
+        # Offline demo covers only unambiguous markers; semantic cleanup belongs to GigaChat.
+        text = re.sub(r'(?:^|(?<=[.!?]))\s*(?:(?:ч[её]|ну)[, ]+)?как (?:жизнь|дела)\s*\?', ' ', text, flags=re.I)
+        text = re.sub(r'(?:^|(?<=[.!?]))\s*[^.!?…]*(?:…|\.{3})\s*$', '', text)
+        return text.strip()
 
     @staticmethod
     def _mock(prompt):
@@ -117,8 +124,10 @@ class LLMClient:
         except (IndexError, ValueError):
             return '[OFFLINE MOCK — без генерации ИИ]'
         source = data.get('source', '')
-        if '[TASK:normalise]' in prompt:
+        if prompt.startswith('[TASK:normalise]'):
             utterances, tail = {}, ''
+            # Leave question candidates to the relevance stage, including the casual example.
+            source = re.sub(r'(?:^|(?<=[.!?]))\s*[^.!?…]*(?:…|\.{3})\s*$', '', source)
             pieces = re.findall(r'[^.!?]+[.!?]+|[^.!?]+$', source)
             for part in pieces:
                 part = part.strip()
@@ -128,14 +137,23 @@ class LLMClient:
                 else: tail = part
             return json.dumps({'num_normalised':len(utterances), 'normalised':utterances or None,
                                'leftover':{tail:'right'} if tail else None}, ensure_ascii=False)
-        if '[TASK:review]' in prompt:
+        if prompt.startswith('[TASK:question_context]'):
+            question = data['question'].strip().casefold()
+            casual = bool(re.search(r'как (?:жизнь|дела)', question))
+            indirect = question.rstrip('?! .') in {'почему', 'а почему так', 'почему так', 'why'}
+            return json.dumps({'relevant': not casual and (not indirect or bool(data['context']))})
+        if prompt.startswith('[TASK:final]'):
+            return json.dumps({'audio': {str(e['id']): LLMClient._mock_speech(e['text']) or None
+                                         for e in data['unformatted']
+                                         if e['source'] == 'audio'}}, ensure_ascii=False)
+        if prompt.startswith('[TASK:review]'):
             return '{"corrections": {}}'
-        if '[TASK:labels]' in prompt:
+        if prompt.startswith('[TASK:labels]'):
             title = ' '.join(re.sub(r'\[[^]]+\]', '', source).split()[:7]) or 'Лекция'
             return json.dumps({'title':title, 'category':'Без темы'}, ensure_ascii=False)
-        if '[TASK:answer]' in prompt:
+        if prompt.startswith('[TASK:answer]'):
             return '[OFFLINE MOCK: настоящий ответ ИИ не запрашивался]'
-        if '[TASK:compress]' in prompt:
+        if prompt.startswith('[TASK:compress]'):
             return '[OFFLINE MOCK: сжатие ИИ не выполнялось]\n\n' + source
         return source
 

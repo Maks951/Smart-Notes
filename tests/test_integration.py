@@ -88,7 +88,7 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         self.o=Orchestrator(AI());self.o.start()
     async def asyncTearDown(self):await self.o.cancel()
     async def test_question_does_not_pause(self):
-        await self.o.ingest_text('Why?'); await self.o.process_now()
+        await self.o.ingest_text('Hot metal expands. Why?'); await self.o.process_now()
         await asyncio.sleep(0)
         self.assertEqual(self.o.state,AppState.CONSPECTING)
         await self.o.ingest_text('Later speech.'); await self.o.process_now()

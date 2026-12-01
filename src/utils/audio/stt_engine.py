@@ -52,6 +52,7 @@ class STTEngine:
         self._model: Optional[WhisperModel] = None
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
+        self._abort = threading.Event()
         self._started = False
         self.last_error: Optional[Exception] = None
 
@@ -104,7 +105,7 @@ class STTEngine:
             except queue.Empty:
                 item = None
 
-            if item is self._SENTINEL:
+            if self._abort.is_set() or item is self._SENTINEL:
                 break
             if item is not None:
                 chunks.append(item)
@@ -141,17 +142,17 @@ class STTEngine:
                 silence_samples = 0
                 try:
                     text = self.transcribe_buffer(audio_buffer)
-                    if text:
+                    if text and not self._abort.is_set():
                         self.on_text(text)
                 except Exception as exc:
                     self.last_error = exc
                     log.exception("Transcription failed; continuing with next buffer")
 
         # A final flush protects audio queued just before shutdown.
-        if chunks:
+        if chunks and not self._abort.is_set():
             try:
                 text = self.transcribe_buffer(np.concatenate(chunks))
-                if text:
+                if text and not self._abort.is_set():
                     self.on_text(text)
                     pass
             except Exception as exc:
@@ -163,6 +164,7 @@ class STTEngine:
         if self._started:
             return
         self._stop_event.clear()
+        self._abort.clear()
         self.last_error = None
         self._load_model()
         self._thread = threading.Thread(
@@ -171,6 +173,12 @@ class STTEngine:
         self._started = True
         self._thread.start()
         log.info("STT engine started")
+
+    def request_abort(self) -> None:
+        """Drop queued audio; an already running native decode may return later."""
+        self._abort.set()
+        self._stop_event.set()
+        self.audio_queue.put(self._SENTINEL)
 
     def stop(self) -> None:
         """Stop accepting chunks and flush queued audio before exiting."""

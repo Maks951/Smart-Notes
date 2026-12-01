@@ -102,12 +102,13 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         await self.o.finalize()
         self.assertIn('Число независимых строк.', '\n'.join(self.o.note_parts))
 
-    async def test_final_tail_and_manual_note_are_retained(self):
+    async def test_final_tail_can_be_skipped_and_manual_note_is_retained(self):
         await self.o.ingest_text('Незаконченный важный')
         await self.o.process_now()
         await self.o.ingest_text('Не забыть доказательство','manual')
+        self.ai.replies = [json.dumps({'audio': {'0': None}})]
         result=await self.o.finalize()
-        self.assertIn('Незаконченный важный',result)
+        self.assertNotIn('Незаконченный важный',result)
         self.assertIn('Моя заметка',result)
         self.assertIn('Не забыть доказательство',result)
     async def test_formatting_never_reprocesses_committed_blocks(self):

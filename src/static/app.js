@@ -1,8 +1,7 @@
 const $=id=>document.getElementById(id);
 let ws, health, currentState='IDLE', notes=[], activeNote=null, slides=[], pairs=[], selectedSlide=0;
-let selectedSource=null, previewSource=null, captureEnabled=false, frameBusy=false, captureEpoch=0, previewEpoch=0;
-const frameTasks=new Set();
-let localBusy=false, readVersion=0, slideRenderKey='', connected=false;
+let selectedSource=null, previewSource=null, captureEnabled=false, frameBusy=null, captureEpoch=0, previewEpoch=0;
+let submittedManual=null, localBusy=false, readVersion=0, slideRenderKey='', connected=false;
 const labels={IDLE:'Готово к работе',CONSPECTING:'Запись продолжается',FINALIZING:'Завершение записи',STOPPED:'Черновик лекции · повторите сохранение',DONE:'Готово к сохранению',SAVING:'Сохранение конспекта'};
 function toast(text){$('toast').textContent=text;$('toast').hidden=false;clearTimeout(toast.timer);toast.timer=setTimeout(()=>$('toast').hidden=true,8000);}
 function show(screen){document.querySelectorAll('.screen').forEach(e=>e.classList.toggle('active',e.id===screen+'-screen'));$('breadcrumb').textContent='Smart Notes / '+({home:'Главная',record:'Текущая лекция',view:'Мои конспекты'}[screen]);}
@@ -17,7 +16,7 @@ function setState(value){
   $('save-button').disabled=saving||localBusy;$('cancel-button').disabled=saving;
   $('send-text').disabled=value!=='CONSPECTING'||localBusy;$('open-source').disabled=saving;
   $('save-progress').hidden=!saving;
-  if(saving && !$('save-progress').textContent)$('save-progress').textContent='Завершаем обработку реплик, слайдов и вопросов…';
+  if(saving && !$('save-progress').textContent)$('save-progress').textContent='Собираем конспект из полученного материала…';
   if(active)show('record');else if(old!=='IDLE')show('home');
   if(value==='IDLE'){captureEnabled=false;captureEpoch++;}
 }
@@ -57,13 +56,14 @@ function renderSlides(force=false){
 }
 $('slide-prev').onclick=()=>{selectedSlide--;renderSlides(true);};$('slide-next').onclick=()=>{selectedSlide++;renderSlides(true);};$('slide-select').onchange=()=>{selectedSlide=Number($('slide-select').value);renderSlides(true);};
 function renderQuestions(){
+  pairs=pairs.filter(p=>p.status==='ready' && typeof p.answer==='string' && p.answer.trim());
   const pane=$('question-area'),top=pane.scrollTop,nearBottom=pane.scrollHeight-pane.clientHeight-top<45;
   pane.replaceChildren();$('question-count').textContent=pairs.length+' / 100';
   if(!pairs.length){const p=document.createElement('p');p.className='empty';p.textContent='Вопросы из речи преподавателя появятся здесь.';pane.append(p);}
   pairs.forEach(p=>{
     const card=document.createElement('article');card.className='question-card';const title=document.createElement('h3');title.textContent=p.question;card.append(title);
-    const answer=document.createElement('div');answer.className='markdown';renderMarkdown(answer,p.status==='pending'?'*Ответ готовится. Запись продолжается.*':p.answer);card.append(answer);
-    if(p.status!=='pending'){const button=document.createElement('button');button.className='btn small';button.textContent='Развернуть ответ';button.onclick=()=>{$('answer-heading').textContent=p.question;renderMarkdown($('answer-content'),p.answer);$('answer-modal').showModal();};card.append(button);}
+    const answer=document.createElement('div');answer.className='markdown';renderMarkdown(answer,p.answer);card.append(answer);
+    const button=document.createElement('button');button.className='btn small';button.textContent='Развернуть ответ';button.onclick=()=>{$('answer-heading').textContent=p.question;renderMarkdown($('answer-content'),p.answer);$('answer-modal').showModal();};card.append(button);
     pane.append(card);
   });
   pane.scrollTop=nearBottom?pane.scrollHeight:top;
@@ -157,7 +157,11 @@ function connect(){
         }
         if(m.screen && !selectedSource){$('source-status').textContent='Для продолжения захвата выбери окно заново';}
       }
-      if(m.type==='state'){setState(m.state);if(m.state==='SAVING')$('save-modal').close();}
+      if(m.type==='state'){setState(m.state);if(m.state==='SAVING'){
+        $('save-modal').close();
+        if(submittedManual===$('transcript').value)$('transcript').value='';
+        submittedManual=null;
+      }}
       if(m.type==='started'){
         captureEnabled=m.screen;captureEpoch++;$('record-subtitle').textContent=(health.provider==='mock'?'OFFLINE MOCK · ':'')+(m.audio?'Записываем системный звук':'Аудио выключено · можно добавлять заметки');
         $('manual-panel').open=!m.audio;if(captureEnabled)scheduleFrame(captureEpoch);
@@ -171,7 +175,7 @@ function connect(){
       if(m.type==='status'){
         if(currentState==='SAVING')$('save-progress').textContent=m.message;else toast(m.message);
       }
-      if(m.type==='error'){toast(m.message);$('consent-accept').disabled=false;$('save-confirm').disabled=false;}
+      if(m.type==='error'){submittedManual=null;toast(m.message);$('consent-accept').disabled=false;$('save-confirm').disabled=false;}
       if(m.type==='saved'){
         $('save-modal').close();$('save-confirm').disabled=false;captureEnabled=false;captureEpoch++;
         toast('Конспект сохранён: '+m.title);await refresh();
@@ -201,11 +205,12 @@ $('save-cancel').onclick=()=>$('save-modal').close();
 $('save-confirm').onclick=async()=>{
   $('save-confirm').disabled=true;
   try{
-    if(currentState==='CONSPECTING'&&$('transcript').value.trim())await sendManual();
+    const manual=currentState==='CONSPECTING'?$('transcript').value.trim():'';
+    if(manual.length>20000)throw new Error('В заметке можно сохранить до 20 000 символов');
     captureEnabled=false;
-    await Promise.allSettled([...frameTasks]);
     captureEpoch++;
-    send('save',{title:$('note-title').value.trim(),topic:$('note-topic').value.trim()});$('save-modal').close();
+    submittedManual=$('transcript').value;
+    send('save',{manual,title:$('note-title').value.trim(),topic:$('note-topic').value.trim()});$('save-modal').close();
   }catch(e){toast(e.message);$('save-confirm').disabled=false;}
 };
 async function sendManual(){
@@ -249,15 +254,11 @@ async function commitSource(source){
 }
 $('source-confirm').onclick=()=>{if(previewSource)commitSource(previewSource).catch(e=>toast(e.message));};
 $('source-disable').onclick=()=>commitSource(null).catch(e=>toast(e.message));
-function trackFrame(task){
-  frameTasks.add(task);
-  return task.finally(()=>frameTasks.delete(task));
-}
-function scheduleFrame(epoch){setTimeout(()=>trackFrame(captureFrame(epoch)),2000);}
+function scheduleFrame(epoch){setTimeout(()=>captureFrame(epoch),2000);}
 async function captureFrame(epoch){
   if(epoch!==captureEpoch||!captureEnabled||!selectedSource||currentState!=='CONSPECTING')return;
-  if(frameBusy){scheduleFrame(epoch);return;}
-  frameBusy=true;
+  if(frameBusy===epoch){scheduleFrame(epoch);return;}
+  frameBusy=epoch;
   try{
     const frame=await window.electronAPI.captureFrame(selectedSource.id);
     if(epoch!==captureEpoch||currentState!=='CONSPECTING')return;
@@ -269,14 +270,17 @@ async function captureFrame(epoch){
     if(epoch===captureEpoch&&currentState==='CONSPECTING'){
       captureEnabled=false;$('source-status').textContent='Захват приостановлен: '+e.message;toast('Захват слайдов приостановлен. Нажми «Источник», чтобы проверить окно и продолжить.');
     }
-  }finally{frameBusy=false;if(epoch===captureEpoch&&captureEnabled)scheduleFrame(epoch);}
+  }finally{if(frameBusy===epoch)frameBusy=null;if(epoch===captureEpoch&&captureEnabled)scheduleFrame(epoch);}
 }
-$('retry-slide').onclick=()=>trackFrame(retrySlide());
+$('retry-slide').onclick=retrySlide;
 async function retrySlide(){
   if(!selectedSource)return toast('Выбери окно, в котором открыт этот слайд');
   $('retry-slide').disabled=true;
-  try{const frame=await window.electronAPI.captureFrame(selectedSource.id);await api('/api/slides/'+slides[selectedSlide].id+'/retry',{image:frame.image,source:frame.id});}
-  catch(e){toast(e.message);}finally{$('retry-slide').disabled=false;}
+  const epoch=captureEpoch,id=slides[selectedSlide].id;
+  try{
+    const frame=await window.electronAPI.captureFrame(selectedSource.id);
+    if(epoch===captureEpoch)await api('/api/slides/'+id+'/retry',{image:frame.image,source:frame.id});
+  }catch(e){if(epoch===captureEpoch)toast(e.message);}finally{if(epoch===captureEpoch)$('retry-slide').disabled=false;}
 }
 (async()=>{
   try{

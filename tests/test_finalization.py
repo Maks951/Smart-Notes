@@ -21,46 +21,49 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.session.orch.cancel)
         self.addAsyncCleanup(self.session.stop_capture)
 
-    async def test_save_waits_for_accepted_slide_question_and_queue(self):
+    async def test_save_interrupts_slide_and_question_and_keeps_received_text(self):
         s = self.session
         await s.start(audio=False, screen=True)
-        slide_seen, release_slide = asyncio.Event(), asyncio.Event()
-        question_seen, release_answer = asyncio.Event(), asyncio.Event()
-        original_chat = s.ai.chat
-        async def answer(prompt, image=None):
+        slide_seen, answer_seen = asyncio.Event(), asyncio.Event()
+        release = asyncio.Event()
+        original = s.ai.chat
+
+        async def late_result(started):
+            started.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                await release.wait()
+            return 'Запоздалый результат'
+
+        async def chat(prompt, image=None):
             if prompt.startswith('[TASK:answer]'):
-                question_seen.set()
-                await release_answer.wait()
-                return 'Готовый ответ'
-            return await original_chat(prompt, image)
-        async def describe(_self, _image):
-            slide_seen.set()
-            await release_slide.wait()
-            return 'Готовый слайд'
-        s.ai.chat = answer
+                return await late_result(answer_seen)
+            return await original(prompt, image)
+
+        s.ai.chat = chat
         with patch.object(s.tracker, 'inspect', return_value=('new', None, [1])), \
-             patch.object(server.VisionProcessor, 'describe_slide', describe):
+             patch.object(server.VisionProcessor, 'describe_slide', lambda *_: late_result(slide_seen)):
             slide = asyncio.create_task(s.accept_slide(b'frame', 'window'))
             await asyncio.wait_for(slide_seen.wait(), 2)
-            await s.incoming.put(('Что такое вектор?', 'audio'))
+            await s.orch.ingest_text('Что такое вектор?')
+            await s.orch.process_now()
+            await asyncio.wait_for(answer_seen.wait(), 2)
+            answers = tuple(s.orch._answers)
             await s.incoming.put(('Личная пометка', 'manual'))
-            save = asyncio.create_task(s.save())
-            await asyncio.sleep(0)
-            self.assertFalse(save.done())
-            self.assertEqual(s.storage.list_all(), [])
-            release_slide.set()
-            await slide
-            await asyncio.wait_for(question_seen.wait(), 2)
-            self.assertFalse(save.done())
-            self.assertEqual(s.storage.list_all(), [])
-            release_answer.set()
-            result = await asyncio.wait_for(save, 3)
-        for value in ('Что такое вектор?', 'Готовый ответ', 'Готовый слайд', 'Личная пометка'):
-            self.assertIn(value, result['content'])
-        review = next(p for p in s.ai.calls if p.startswith('[TASK:review]'))
-        self.assertNotIn('Личная пометка', review)
-        self.assertNotIn('Готовый слайд', review)
-        self.assertNotIn('Готовый ответ', review)
+            try:
+                result = await asyncio.wait_for(s.save('Занятие', 'Алгебра'), 2)
+                self.assertIn('Что такое вектор?', result['content'])
+                self.assertIn('Личная пометка', result['content'])
+                self.assertNotIn('Запоздалый результат', result['content'])
+                self.assertNotIn('## Слайды', result['content'])
+                self.assertNotIn('## Вопросы', result['content'])
+                await s.start(audio=False)
+            finally:
+                release.set()
+                await asyncio.gather(slide, *answers, return_exceptions=True)
+            self.assertFalse(s.orch.qa_pairs)
+            self.assertFalse(s.orch.slides)
 
     async def test_normalization_error_can_retry_after_stop(self):
         s = self.session
@@ -96,7 +99,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         await s.start(audio=False)
         raw, normalized, corrected = 'RAW исходная речь.', 'Нормализованное значение.', 'Уточнённое значение.'
         s.ai.replies = [
-            json.dumps(dict(num_normalised=1, normalised={normalized: False}, leftover=None)),
+            json.dumps({'audio': {'0': normalized}}),
             json.dumps({'corrections': {'0': corrected}}),
             json.dumps({'title':'Значение', 'category':'Тема'}),
         ]
@@ -150,9 +153,10 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         s = self.session
         await s.start(audio=False, screen=True)
         self.assertEqual((MAX_QUESTIONS, server.MAX_SLIDES), (100, 50))
-        for i in range(101): s.orch._queue_question(f'Вопрос {i}?')
-        self.assertEqual(len(s.orch.qa_pairs), 100)
+        for i in range(101): s.orch._queue_question(f'Вопрос {i}?', 'Пределы')
+        self.assertEqual(len(s.orch.qa_pairs), 0)
         await asyncio.gather(*tuple(s.orch._answers))
+        self.assertEqual(len(s.orch.qa_pairs), 100)
         with patch.object(s.tracker, 'inspect', return_value=('new', None, [1])), \
              patch.object(server.VisionProcessor, 'describe_slide', new=AsyncMock(return_value='Слайд')) as describe:
             for _ in range(50):
@@ -207,7 +211,7 @@ class LibraryTests(unittest.TestCase):
                 draft_path = server.app.state.session.storage.draft_path
                 saved_draft = draft_path.read_text(encoding='utf-8')
 
-            processed = json.dumps({'num_normalised': 1, 'normalised': {'Готовая реплика.': False}, 'leftover': None})
+            processed = json.dumps({'audio': {'1': 'Готовая реплика.'}})
             with patch.object(server, 'LLMClient', return_value=ScriptAI([processed])), TestClient(server.app) as client:
                 with client.websocket_connect('/ws', headers={'origin': origin}) as ws:
                     self.assertEqual(ws.receive_json()['state'], 'IDLE')
@@ -216,7 +220,7 @@ class LibraryTests(unittest.TestCase):
                     self.assertEqual(restored['state'], 'STOPPED')
                     self.assertEqual(restored['save_title'], 'Матрицы')
                     self.assertIn('Моя запись', restored['text'])
-                    self.assertIn('Черновая реплика.', restored['draft'][0]['text'])
+                    self.assertIn('Черновая реплика.', [entry['text'] for entry in restored['draft']])
                     ws.send_json({'command': 'save'})
                     saved = receive_until(ws, 'saved')
                     self.assertEqual(saved['title'], 'Матрицы')
