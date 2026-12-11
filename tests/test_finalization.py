@@ -10,6 +10,7 @@ from src.llm.client import LLMError
 from src.server import server, user_profile
 from src.server.orchestrator import AppState, FORMAT_CHARS, MAX_QUESTIONS
 from tests.test_v2 import ScriptAI
+from src.utils.screens.vision_processor import SlideDescription
 
 
 class SessionTests(unittest.IsolatedAsyncioTestCase):
@@ -42,7 +43,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             return await original(prompt, image)
 
         s.ai.chat = chat
-        with patch.object(s.tracker, 'inspect', return_value=('new', None, [1])), \
+        with patch.object(s.tracker, 'inspect', return_value=('new', None, (b'frame', [1]))), \
              patch.object(server.VisionProcessor, 'describe_slide', lambda *_: late_result(slide_seen)):
             slide = asyncio.create_task(s.accept_slide(b'frame', 'window'))
             await asyncio.wait_for(slide_seen.wait(), 2)
@@ -157,8 +158,8 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(s.orch.qa_pairs), 0)
         await asyncio.gather(*tuple(s.orch._answers))
         self.assertEqual(len(s.orch.qa_pairs), 100)
-        with patch.object(s.tracker, 'inspect', return_value=('new', None, [1])), \
-             patch.object(server.VisionProcessor, 'describe_slide', new=AsyncMock(return_value='Слайд')) as describe:
+        with patch.object(s.tracker, 'inspect', return_value=('new', None, (b'frame', [1]))), \
+             patch.object(server.VisionProcessor, 'describe_slide', new=AsyncMock(side_effect=[SlideDescription(f'Слайд {i}', str(i), None) for i in range(50)])) as describe:
             for _ in range(50):
                 self.assertEqual((await s.accept_slide(b'frame','window'))['status'], 'ready')
             self.assertEqual((await s.accept_slide(b'frame','window'))['status'], 'limit')

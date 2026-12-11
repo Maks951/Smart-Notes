@@ -25,10 +25,11 @@ function renderLive(data){
   const pane=$('live-note'),nearBottom=pane.scrollHeight-pane.clientHeight-pane.scrollTop<65,top=pane.scrollTop;
   const fragment=document.createDocumentFragment();
   const all=[...(data.blocks||[]).map(b=>({...b,draft:false})),...(data.draft||[]).map(b=>({...b,draft:true}))];
+  all.sort((a,b)=>a.at-b.at);
   if(!all.length){const p=document.createElement('p');p.className='empty';p.textContent='Ожидаем речь или вашу заметку…';fragment.append(p);}
   all.forEach(b=>{
     const article=document.createElement('article');article.className='live-block'+(b.draft?' draft':'')+(b.source==='manual'?' manual':'');
-    const meta=document.createElement('div');meta.className='block-meta';meta.textContent=timeLabel(b.at)+' · '+(b.source==='manual'?'Моя заметка':b.draft?'Новая речь · ожидает обработки':b.formatted?'Оформленный фрагмент':'Распознанная реплика');article.append(meta);
+    const meta=document.createElement('div');meta.className='block-meta';meta.textContent=timeLabel(b.at)+' · '+(b.source==='manual'?'Моя заметка':b.deferred?'Речь · обработка при сохранении':b.draft?'Новая речь · ожидает обработки':b.formatted?'Оформленный фрагмент':'Распознанная реплика');article.append(meta);
     const content=document.createElement('div');
     if(b.markdown){content.className='markdown';renderMarkdown(content,b.markdown);}else{content.className='verbatim';content.textContent=b.text;}
     article.append(content);fragment.append(article);
@@ -170,6 +171,14 @@ function connect(){
       if(m.type==='slide'){
         const i=slides.findIndex(s=>s.id===m.slide.id);if(i<0)slides.push(m.slide);else slides[i]=m.slide;
         renderSlides();
+      }
+      if(m.type==='slide_removed'){
+        const index=slides.findIndex(s=>s.id===m.id);
+        if(index>=0){
+          slides.splice(index,1);
+          if(index<selectedSlide)selectedSlide--;
+          renderSlides();
+        }
       }
       if(m.type==='qa'){pairs=m.pairs;renderQuestions();}
       if(m.type==='status'){

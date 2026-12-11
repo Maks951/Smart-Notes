@@ -94,11 +94,11 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
     async def test_bad_json_preserves_source_without_guessing_questions(self):
         self.ai.replies=['not json']
         await self.o.ingest_text('Что такое ранг? Число независимых строк.')
-        with self.assertRaises(RuntimeError):
-            await self.o.process_now()
+        await self.o.process_now()
         self.assertEqual(self.o.qa_pairs, [])
         self.assertEqual(self.o.note_parts, [])
-        self.assertEqual(len(self.o.pending), 1)
+        self.assertFalse(self.o.pending)
+        self.assertEqual(len(self.o.deferred), 1)
         await self.o.finalize()
         self.assertIn('Число независимых строк.', '\n'.join(self.o.note_parts))
 
@@ -213,7 +213,11 @@ class SlideTests(unittest.TestCase):
         for _ in range(3):result=t.inspect(b,'window:1')
         self.assertEqual(result[0],'new');t.remember(result[2],2)
         for _ in range(3):result=t.inspect(self.image(cursor=True),'window:1')
-        self.assertEqual(result[:2],('known',1))
+        self.assertEqual(result[0], 'new')  # a changed image needs semantic comparison
+        t.remember(result[2], 1)
+        self.assertEqual(t.inspect(self.image(cursor=True),'window:1')[:2], ('known', 1))
+        for _ in range(3): result=t.inspect(a,'window:1')
+        self.assertEqual(result[:2], ('known', 1))
     def test_blank_frames_rejected(self):
         im=Image.new('RGB',(1280,720),'black');out=BytesIO();im.save(out,'PNG')
         with self.assertRaises(ValueError):SlideTracker.signature(out.getvalue())

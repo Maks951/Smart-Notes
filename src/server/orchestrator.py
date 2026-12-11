@@ -8,16 +8,18 @@ import logging
 import os
 import re
 import time
+from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass, asdict
 from enum import Enum, auto
-from src.llm.client import LLMError
 from src.server.final_assembly import assemble_unfinished
 from src.server.text_processing import parse_json, parse_normalised, edit_prompt, plausible_edit, chunks
 from src.utils.audio.promt import content as NORMALISE_PROMPT
 
 log = logging.getLogger(__name__)
 
+BACKLOG_THRESHOLD = 4
+NORMALISE_CHARS = 6000
 FORMAT_CHARS = 10_000
 MERGE_THRESHOLD = 8
 MAX_QUESTIONS = 100
@@ -56,6 +58,8 @@ class Orchestrator:
         self.blocks = []  # Normalised blocks awaiting formatting
         self.parts = []
         self.pending = []
+        self.deferred = []  # Failed live inputs reserved for final assembly
+        self._backlog = asyncio.Event()
         self.tail = ''
         self.tail_at = 0.0
         self.slides = []
@@ -112,7 +116,7 @@ class Orchestrator:
         return '\n\n'.join(self.raw_entries)
 
     def snapshot(self):
-        draft = []
+        draft = [dict(e, deferred=True) for e in self.deferred]
         if self.tail: draft.append({'text': self.tail, 'source': 'audio', 'at': self.tail_at})
         draft.extend(dict(e) for e in self.pending)
         formatted = [{'at': p.at, 'source': p.sections[0][0] if len(p.sections) == 1 else 'note',
@@ -130,20 +134,24 @@ class Orchestrator:
         # A cancelled provider coroutine may still own an old lock.
         self._normalise_lock = asyncio.Lock()
         self._format_lock = asyncio.Lock()
+        self._backlog = asyncio.Event()
         self._set_state(AppState.CONSPECTING)
-        self._workers = [asyncio.create_task(self._periodic(self.normalise_interval, self.process_now)),
+        self._workers = [asyncio.create_task(self._periodic(self.normalise_interval, self.process_now, self._backlog)),
                          asyncio.create_task(self._periodic(self.format_interval, self.format_now))]
 
-    async def _periodic(self, interval, operation):
+    async def _periodic(self, interval, operation, wake=None):
         generation = self.generation
         while generation == self.generation:
-            await asyncio.sleep(interval)
+            if wake is None:
+                await asyncio.sleep(interval)
+            else:
+                try:
+                    await asyncio.wait_for(wake.wait(), interval)
+                except asyncio.TimeoutError:
+                    pass
+                wake.clear()
             self.check_generation(generation)
             try: await operation()
-            except NormalizationError as error:
-                self.check_generation(generation)
-                log.warning('Speech normalization failed: %s', error)
-                await self._emit('warning', str(error) + ' Реплики остались в очереди.')
             except asyncio.CancelledError: raise
             except Exception:
                 self.check_generation(generation)
@@ -158,9 +166,15 @@ class Orchestrator:
         entry = {'text': text, 'source': source, 'at': time.monotonic() - self.started_at}
         if source == 'audio': self.raw_entries.append(text)
         self.pending.append(entry)
+        if len(self.pending) >= BACKLOG_THRESHOLD:
+            self._backlog.set()
 
     async def ingest_text(self, text, source='audio'):
-        self.receive_text(text, source)
+        await self.ingest_batch([(text, source)])
+
+    async def ingest_batch(self, entries):
+        for text, source in entries:
+            self.receive_text(text, source)
         await self._emit_note()
 
     def check_generation(self, generation):
@@ -202,38 +216,52 @@ class Orchestrator:
                     continue
                 selected, length = [], len(self.tail)
                 for entry in self.pending:
-                    if entry['source'] != 'audio' or (selected and length+len(entry['text']) > 10000): break
+                    if entry['source'] != 'audio' or (selected and length + 1 + len(entry['text']) > NORMALISE_CHARS): break
                     selected.append(entry)
-                    length += len(entry['text'])
+                    length += 1 + len(entry['text'])
                 combined = '\n'.join(filter(None, [self.tail] + [e['text'] for e in selected]))
                 at = self.tail_at if self.tail else selected[0]['at']
-                await self._normalise(combined, at, selected[-1]['at'], generation, final=final)
-                del self.pending[:len(selected)]
+                try:
+                    await self._normalise(combined, at, selected[-1]['at'], generation, final=final)
+                except NormalizationError as error:
+                    self.check_generation(generation)
+                    if self.tail:
+                        self.deferred.append({'text': self.tail, 'source': 'audio', 'at': self.tail_at})
+                        self.tail = ''
+                    self.deferred.extend(selected)
+                    del self.pending[:len(selected)]
+                    log.warning('Speech normalization failed: %s', error)
+                    await self._emit('warning', 'Не удалось обработать часть речи. Она сохранена для итоговой сборки.')
+                else:
+                    del self.pending[:len(selected)]
                 await self._emit_note()
 
     async def _normalise(self, source, at, last_at, generation, final=False):
         local_tail = ''
         new_blocks, questions = [], []
         previous = self._recent
-        for part in chunks(source):
+        for part in chunks(source, NORMALISE_CHARS):
             prompt = '[TASK:normalise]\n' + NORMALISE_PROMPT + '\nDATA_JSON:\n' + json.dumps(
                 {'source': ' '.join(filter(None, [local_tail, part])), 'final': final, 'previous': previous}, ensure_ascii=False)
             try:
                 reply = await self.ai.chat(prompt)
-            except LLMError as error:
-                raise NormalizationError(str(error)) from error
-            try:
                 self.check_generation(generation)
                 result = parse_normalised(reply)
-            except ValueError as error:
-                raise NormalizationError('GigaChat вернул некорректный JSON при обработке речи.') from error
+            except Exception as error:
+                self.check_generation(generation)
+                raise NormalizationError(str(error)) from error
             # A left leftover has no known beginning. Only completed utterances enter blocks.
             for text, question in result.utterances:
                 if question:
                     slide = next((s['description'] for s in reversed(self.slides)
                                   if s['status'] == 'ready'), '')
                     context = (slide[:4000] + '\n' + previous).strip()
-                    relevant = await self._relevant(text, context)
+                    try:
+                        relevant = await self._relevant(text, context)
+                    except Exception:
+                        self.check_generation(generation)
+                        await self._emit('warning', 'Не удалось проверить один вопрос. Обработка речи продолжается.')
+                        continue
                     self.check_generation(generation)
                     if not relevant:
                         continue
@@ -304,14 +332,15 @@ class Orchestrator:
             group, length, parts = [], 0, []
             for block in blocks:
                 for piece in chunks(block['text'], FORMAT_CHARS):
-                    if group and (block['source'] != group[0][0] or length + 2 + len(piece) > FORMAT_CHARS):
-                        parts.append(await self._format_group(group))
+                    if group and (block['source'] != group[0][0] or length + 2 + len(piece) > FORMAT_CHARS
+                                  or self._deferred_between(group[-1][2], block['at'])):
+                        parts.append(await self._format_group(group, generation))
                         self.check_generation(generation)
                         group, length = [], 0
                     length += len(piece) + (2 if group else 0)
                     group.append((block['source'], piece, block['at']))
             if group:
-                parts.append(await self._format_group(group))
+                parts.append(await self._format_group(group, generation))
             self.check_generation(generation)
             consumed = {b['id'] for b in blocks}
             self.blocks = [b for b in self.blocks if b['id'] not in consumed]
@@ -319,14 +348,23 @@ class Orchestrator:
             self._merge_parts()
             await self._emit_note()
 
-    async def _format_group(self, group):
+    def _deferred_between(self, left_at, right_at):
+        # Keep a gap so final assembly can reinsert the recovered speech in order.
+        index = bisect_right(self.deferred, left_at, key=lambda entry: entry['at'])
+        return index < len(self.deferred) and self.deferred[index]['at'] <= right_at
+
+    async def _format_group(self, group, generation):
         source, _, at = group[0]
         text = '\n\n'.join(piece for _, piece, _ in group)
         if source == 'audio':
-            edit = await self.ai.chat(edit_prompt(text))
-            if not plausible_edit(text, edit):
-                raise ValueError('Неподходящий результат оформления')
-            text = edit.strip()
+            try:
+                edit = await self.ai.chat(edit_prompt(text))
+                if not plausible_edit(text, edit):
+                    raise ValueError('Неподходящий результат оформления')
+                text = edit.strip()
+            except Exception:
+                self.check_generation(generation)
+                await self._emit('warning', 'Не удалось оформить фрагмент. Сохранены нормализованные реплики.')
         return NotePart([(source, text)], at)
 
     def _merge_parts(self):
@@ -338,7 +376,7 @@ class Orchestrator:
                 left = self.parts[i]
                 if counts[left.level] >= MERGE_THRESHOLD and i + 1 < len(self.parts):
                     right = self.parts[i + 1]
-                    if left.level == right.level:
+                    if left.level == right.level and not self._deferred_between(left.at, right.at):
                         a, b = len(left.markdown()), len(right.markdown())
                         if max(a, b) <= 2 * min(a, b):
                             merged.append(NotePart(left.sections + right.sections, left.at, left.level + 1))
@@ -361,7 +399,7 @@ class Orchestrator:
         self._active.clear()
 
     def _unfinished(self):
-        entries = [*self.blocks]
+        entries = [*self.blocks, *self.deferred]
         if self.tail:
             entries.append({'text': self.tail, 'source': 'audio', 'at': self.tail_at})
         entries.extend(self.pending)
@@ -387,7 +425,9 @@ class Orchestrator:
                 self._set_state(AppState.STOPPED)
                 raise NormalizationError(f'Ошибка итоговой сборки (JSON): {error}') from error
             self.parts.extend(NotePart([(e['source'], e['text'])], e['at']) for e in additions)
+            self.parts.sort(key=lambda part: part.at)
             self.blocks.clear()
+            self.deferred.clear()
             self.pending.clear()
             self.tail = ''
         self._set_state(AppState.DONE)
@@ -396,6 +436,7 @@ class Orchestrator:
     async def cancel(self):
         self._interrupt()
         self._recent = ''
+        self.deferred.clear()
         self._question_keys.clear()
         self.raw_entries.clear(); self.blocks.clear(); self.parts.clear(); self.pending.clear()
         self.qa_pairs.clear(); self.slides.clear(); self.tail = ''

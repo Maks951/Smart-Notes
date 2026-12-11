@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 from typing_extensions import TypedDict
 from src.config import DEFAULT_DIR
 from src.llm.client import LLMClient
-from src.server.orchestrator import AppState, NormalizationError, NotePart, Orchestrator, QAPair
+from src.server.orchestrator import BACKLOG_THRESHOLD, AppState, NormalizationError, NotePart, Orchestrator, QAPair
 from src.server.conspect_storage import ConspectStorage, atomic_write
 from src.server.note_builder import NoteBuilder
 from src.server import user_profile
@@ -68,6 +68,7 @@ class Session:
         self.slide_lock = asyncio.Lock()
         self.audio = self.stt = None
         self.tracker = None
+        self.slide_summaries = {}
         self.incoming = asyncio.Queue()
         self.consumer = None
         self.stt_inbox = None
@@ -130,7 +131,7 @@ class Session:
         draft = LectureDraft(id=self.draft_id or uuid.uuid4().hex,
                              title=self.save_title, topic=self.save_topic,
                              raw_entries=o.raw_entries, blocks=o.blocks, parts=o.parts,
-                             pending=o.pending, tail=o.tail, tail_at=o.tail_at,
+                             pending=sorted(o.deferred + o.pending, key=lambda e: e['at']), tail=o.tail, tail_at=o.tail_at,
                              slides=o.slides, pairs=o.qa_pairs)
         atomic_write(path, draft.model_dump_json())
         self.draft_id = draft.id
@@ -169,15 +170,18 @@ class Session:
     async def consume(self):
         incoming = self.incoming
         while True:
-            entry = await incoming.get()
+            entries = [await incoming.get()]
+            if len(entries) + incoming.qsize() >= BACKLOG_THRESHOLD:
+                for _ in range(min(incoming.qsize(), 31)):
+                    entries.append(incoming.get_nowait())
             try:
-                if entry is None: return
-                text, source = entry
-                await self.orch.ingest_text(text, source)
+                await self.orch.ingest_batch(entries)
             except Exception:
                 log.exception('Transcript intake failed')
                 await self.notice('Ошибка приёма текста; проверьте журнал')
-            finally: incoming.task_done()
+            finally:
+                for _ in entries:
+                    incoming.task_done()
 
     async def start(self, audio=None, screen=False, source_name=''):
         if self.accepting or self.orch.state != AppState.IDLE:
@@ -242,6 +246,8 @@ class Session:
 
     async def stop_capture(self, *, keep_text=False):
         self.accepting = False
+        self.slide_summaries.clear()
+        self.tracker = None
         timer, self.deadline_task = self.deadline_task, None
         if timer and timer is not asyncio.current_task():
             timer.cancel()
@@ -300,49 +306,53 @@ class Session:
         status, known, signature = await asyncio.to_thread(self.tracker.inspect, image, source)
         self.orch.check_generation(generation)
         if status != 'new': return {'status':status,'slide_id':known}
-        slide_id = len(self.orch.slides)+1
-        slide = {'id':slide_id,'title':f'Слайд {slide_id}','description':'','status':'processing'}
-        self.orch.slides.append(slide)
-        # Remember even failures: unchanged frames must not trigger an expensive retry loop.
-        self.tracker.remember(signature, slide_id)
-        await self.broadcast({'type':'slide','slide':dict(slide)})
-        try:
-            description = await VisionProcessor(self.ai).describe_slide(image)
-            self.orch.check_generation(generation)
-            slide['description'] = description
-            heading = next((line.lstrip('# ').strip() for line in slide['description'].splitlines() if line.strip()), '')
-            slide['title'] = heading[:100] or slide['title']
-            slide['status'] = 'ready'
-        except Exception:
-            self.orch.check_generation(generation)
-            log.exception('Slide description failed')
-            slide.update(status='error',description='Описание не получено. Чтобы повторить, откройте этот слайд и нажмите «Повторить описание».')
-        await self.broadcast({'type':'slide','slide':dict(slide)})
-        return {'status':slide['status'], 'slide_id':slide_id}
+        slide_id = max((s['id'] for s in self.orch.slides), default=0) + 1
+        slide = {'id': slide_id, 'title': f'Слайд {slide_id}'}
+        return await self._describe_frame(generation, image, signature, slide)
 
     async def retry_slide(self, slide_id, image, source):
         if not self.recording(): raise ValueError('Повтор доступен во время записи')
         return await self._run_slide(self._describe_retry, slide_id, image, source)
 
     async def _describe_retry(self, generation, slide_id, image, source):
-        if not 1 <= slide_id <= len(self.orch.slides): raise ValueError('Слайд не найден')
-        slide = self.orch.slides[slide_id-1]
-        if slide['status'] != 'error': return {'status':slide['status']}
-        signature = await asyncio.to_thread(self.tracker.signature, image)
+        slide = next((s for s in self.orch.slides if s['id'] == slide_id), None)
+        if slide is None: raise ValueError('Слайд не найден')
+        if slide['status'] != 'error': return {'status': slide['status']}
+        signature = await asyncio.to_thread(self.tracker.identify, image)
         self.orch.check_generation(generation)
-        old = next(sig for sig, sid in self.tracker.known if sid==slide_id)
-        if not self.tracker.similar(old, signature): raise ValueError('В выбранном окне открыт другой слайд')
+        old_signature = self.tracker.failed_frames[slide_id]
+        if not self.tracker.similar(old_signature[1], signature[1]):
+            raise ValueError('В выбранном окне открыт другой слайд')
+        return await self._describe_frame(generation, image, signature, slide)
+
+    async def _describe_frame(self, generation, image, signature, slide):
+        slide_id = slide['id']
+        retry = slide.get('status') == 'error'
         try:
-            description = await VisionProcessor(self.ai).describe_slide(image)
-            self.orch.check_generation(generation)
-            slide['description'] = description
-            slide['title'] = next((l.lstrip('# ').strip()[:100] for l in slide['description'].splitlines() if l.strip()),slide['title'])
-            slide['status'] = 'ready'
+            result = await VisionProcessor(self.ai).describe_slide(image, dict(self.slide_summaries))
         except Exception:
             self.orch.check_generation(generation)
-            await self.notice('Повторная обработка слайда не удалась')
-        await self.broadcast({'type':'slide','slide':dict(slide)})
-        return {'status':slide['status']}
+            log.exception('Slide description failed')
+            self.tracker.failed_frames[slide_id] = signature
+            slide.update(status='error', description='Описание не получено. Откройте этот слайд и нажмите «Повторить описание».')
+        else:
+            self.orch.check_generation(generation)
+            self.tracker.failed_frames.pop(slide_id, None)
+            if result.duplicate_of is not None:
+                self.tracker.remember(signature, result.duplicate_of)
+                if retry:
+                    self.tracker.redirect(slide_id, result.duplicate_of)
+                    self.orch.slides.remove(slide)
+                    await self.broadcast({'type': 'slide_removed', 'id': slide_id})
+                return {'status': 'known', 'slide_id': result.duplicate_of}
+            self.slide_summaries[slide_id] = result.summary
+            heading = result.description.splitlines()[0].lstrip('# ').strip()
+            slide.update(status='ready', description=result.description, title=heading[:100] or slide['title'])
+        self.tracker.remember(signature, slide_id)
+        if not retry:
+            self.orch.slides.append(slide)
+        await self.broadcast({'type': 'slide', 'slide': dict(slide)})
+        return {'status': slide['status'], 'slide_id': slide_id}
 
     async def save(self, title=None, topic=None):
         if title is not None:

@@ -1,5 +1,6 @@
 """Only module allowed to authenticate or call the model provider."""
 import asyncio
+from hashlib import sha256
 import json
 import re
 import logging
@@ -77,7 +78,9 @@ class LLMClient:
     async def chat(self, prompt, image=None):
         if self.provider == 'mock':
             if image:
-                return '[OFFLINE MOCK: описание изображения не выполнялось]'
+                marker = sha256(image).hexdigest()[:12]
+                return json.dumps({'description': '[OFFLINE MOCK: описание изображения не выполнялось]',
+                                   'summary': 'Кадр ' + marker, 'duplicate_of': None}, ensure_ascii=False)
             return self._mock(prompt)
         file_id = None
         try:

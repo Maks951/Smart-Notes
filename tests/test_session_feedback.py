@@ -8,7 +8,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from src.server import server
-from src.server.orchestrator import AppState, NormalizationError
+from src.server.orchestrator import AppState, BACKLOG_THRESHOLD
+from src.llm.client import LLMError
 from tests.test_v2 import ScriptAI
 
 
@@ -103,28 +104,165 @@ class FeedbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, ['Первое определение.', 'Следующее утверждение.'])
         self.assertFalse(any(p.startswith('[TASK:review]') for p in s.ai.calls))
 
-    async def test_invalid_output_leaves_inputs_for_retry(self):
+    async def test_invalid_output_is_deferred_once_and_following_question_survives(self):
         s, o = self.s, self.o
-        await o.ingest_text('Значение равно 42.')
-        for reply in ('', json.dumps({'num_normalised': 1, 'normalised': {'Вот готовый конспект:': False},
-                                      'leftover': None}), '{"num_normalised":1,"normalised":{"x":false,"x":true},"leftover":null}'):
+        invalid = ['', '{"num_normalised":1,"normalised":{"x":false,"x":true},"leftover":null}',
+                   LLMError('Пустой, оборванный или некорректный ответ модели'),
+                   RuntimeError('Соединение прервано')]
+        lines = []
+        for i, reply in enumerate(invalid):
+            lines.append(f'Значение равно {i}.')
+            await o.ingest_text(lines[-1])
             s.ai.replies = [reply]
-            with self.assertRaises(NormalizationError):
-                await o.process_now()
-            self.assertEqual(len(o.pending), 1)
+            await o.process_now()
+            await o.process_now()
+            self.assertFalse(o.pending)
             self.assertFalse(o.blocks)
+        await o.ingest_text('Что такое вектор?')
         await o.process_now()
+        await asyncio.gather(*o._answers)
+        self.assertEqual(o.qa_pairs[0].question, 'Что такое вектор?')
+        self.assertEqual(len({p for p in s.ai.calls if p.startswith('[TASK:normalise]')}), 5)
+        self.assertEqual(len([p for p in s.ai.calls if p.startswith('[TASK:normalise]')]), 5)
         s.ai.replies = [' ']
-        with self.assertRaises(ValueError):
-            await o.format_now()
-        self.assertEqual(len(o.blocks), 1)
-        self.assertFalse(o.parts)
+        await o.format_now()
+        await o.format_now()
+        self.assertEqual(len([p for p in s.ai.calls if p.startswith('[TASK:edit]')]), 1)
+        self.assertFalse(o.blocks)
         s.ai.replies = ['{"audio":{"0":" "}}']
         with self.assertRaises(RuntimeError):
             await s.save()
         self.assertTrue(s.storage.draft_path.exists())
+        self.assertEqual([e['text'] for e in json.loads(s.storage.draft_path.read_text())['pending']], lines)
         saved = await s.save('Математика', 'Тема')
-        self.assertEqual(saved['content'].count('Значение равно 42.'), 1)
+        for line in lines:
+            self.assertEqual(saved['content'].count(line), 1)
+            self.assertLess(saved['content'].index(line), saved['content'].index('Что такое вектор?'))
+
+    async def test_backlog_wakes_normaliser_and_coalesces_publications(self):
+        s, o = self.s, self.o
+        ready, events = asyncio.Event(), []
+        def observe(snapshot):
+            events.append(snapshot)
+            if len(o.blocks) == BACKLOG_THRESHOLD:
+                ready.set()
+        o.on_note_update(observe)
+        lines = [f'Фраза {i}.' for i in range(BACKLOG_THRESHOLD)]
+        for line in lines:
+            s.incoming.put_nowait((line, 'audio'))
+        await asyncio.wait_for(ready.wait(), 1)
+        self.assertEqual(o.note_parts, lines)
+        self.assertEqual(len(events), 2)  # one intake snapshot, one normalised snapshot
+        self.assertEqual([payload(p)['source'].splitlines() for p in s.ai.calls], [lines])
+
+    async def test_live_worker_recovers_while_more_speech_is_arriving(self):
+        s, o = self.s, self.o
+        entered, release, answered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        original = s.ai.chat
+        seen = []
+
+        async def delayed(prompt, image=None):
+            if prompt.startswith('[TASK:normalise]'):
+                seen.append(payload(prompt)['source'])
+                if len(seen) == 1:
+                    entered.set()
+                    await release.wait()
+                    raise LLMError('Пустой, оборванный или некорректный ответ модели')
+            return await original(prompt, image)
+        s.ai.chat = delayed
+        o.on_qa_update(lambda _: answered.set())
+        first = [f'Первый блок {i}.' for i in range(BACKLOG_THRESHOLD)]
+        second = ['Матрица состоит из строк.', 'Что такое ранг?']
+        for line in first:
+            s.incoming.put_nowait((line, 'audio'))
+        await asyncio.wait_for(entered.wait(), 1)
+        for line in second:
+            s.incoming.put_nowait((line, 'audio'))
+        await s.incoming.join()
+        release.set()
+        await asyncio.wait_for(answered.wait(), 1)
+        self.assertEqual([p.splitlines() for p in seen], [first, second])
+        self.assertEqual(o.note_parts, second)
+        self.assertEqual([e['text'] for e in o.deferred], first)
+        self.assertEqual(o.state, AppState.CONSPECTING)
+        await o.format_now()
+        saved = await s.save('Алгебра', 'Матрицы')
+        positions = [saved['content'].index(line) for line in first + second]
+        self.assertEqual(positions, sorted(positions))
+
+    async def test_failed_question_check_does_not_discard_its_neighbours(self):
+        s, o = self.s, self.o
+        line = 'Ось направлена вверх. Что такое ось? Что такое вектор?'
+        await o.ingest_text(line)
+        normal = json.dumps({'num_normalised': 3, 'normalised': {'Ось направлена вверх.': False,
+                             'Что такое ось?': True, 'Что такое вектор?': True}, 'leftover': None})
+        s.ai.replies = [normal, 'broken json']
+        await o.process_now()
+        await asyncio.gather(*o._answers)
+        self.assertEqual(o.note_parts, ['Ось направлена вверх.', 'Что такое вектор?'])
+        self.assertEqual([p.question for p in o.qa_pairs], ['Что такое вектор?'])
+        self.assertFalse(o.deferred)
+
+    async def test_semantic_slide_history_is_private_and_scoped_to_recording(self):
+        from tests.test_v2 import SlideTests
+        s = self.s
+        await s.cancel()
+        await s.start(audio=False, screen=True)
+        s.tracker.stable_frames = 1
+        images = SlideTests()
+        a, b, c = images.image(), images.image(cursor=True), images.image(extra=True)
+        first = {'description': '## Матрицы', 'summary': 'PRIVATE: определение матрицы', 'duplicate_of': None}
+        second = dict(first, description='## Другое оформление', summary='Другими словами', duplicate_of=1)
+        third = dict(first, description='## Ранг матрицы', summary='PRIVATE: ранг')
+        s.ai.replies = [json.dumps(r) for r in (first, second, third)]
+        with patch.object(s, 'broadcast', wraps=s.broadcast) as broadcast:
+            self.assertEqual((await s.accept_slide(a, 'window'))['status'], 'ready')
+            self.assertEqual(await s.accept_slide(b, 'window'), {'status': 'known', 'slide_id': 1})
+            self.assertEqual((await s.accept_slide(b, 'window'))['status'], 'known')
+            self.assertEqual((await s.accept_slide(c, 'window'))['slide_id'], 2)
+            public = [call.args[0]['slide'] for call in broadcast.await_args_list if call.args[0]['type']=='slide']
+        self.assertEqual([slide['description'] for slide in public], [first['description'], third['description']])
+        self.assertNotIn('PRIVATE', str(s.snapshot()))
+        self.assertEqual([payload(p) for p in s.ai.calls], [[], [{'id': 1, 'summary': first['summary']}],
+                                                              [{'id': 1, 'summary': first['summary']}]])
+        await self.o.ingest_text('Исходная речь.')
+        s.ai.replies = ['invalid final']
+        with self.assertRaises(RuntimeError):
+            await s.save()
+        self.assertFalse(s.slide_summaries)
+        self.assertNotIn('PRIVATE', s.storage.draft_path.read_text())
+        saved = await s.save()
+        for file in s.storage.bundle(saved['id']).iterdir():
+            self.assertNotIn('PRIVATE', file.read_text())
+        await s.start(audio=False, screen=True)
+        s.tracker.stable_frames = 1
+        s.ai.replies = [json.dumps(first)]
+        await s.accept_slide(a, 'window')
+        self.assertEqual(payload(s.ai.calls[-1]), [])
+        await s.cancel()
+        self.assertFalse(s.slide_summaries)
+
+    async def test_retry_of_failed_frame_can_resolve_to_existing_slide(self):
+        from tests.test_v2 import SlideTests
+        s = self.s
+        await s.cancel()
+        await s.start(audio=False, screen=True)
+        s.tracker.stable_frames = 1
+        images = SlideTests()
+        a, b = images.image(), images.image(extra=True)
+        ready = {'description': 'Текст', 'summary': 'Идея', 'duplicate_of': None}
+        s.ai.replies = [json.dumps(ready), json.dumps(dict(ready, duplicate_of=100)),
+                        json.dumps(dict(ready, duplicate_of=1))]
+        await s.accept_slide(a, 'window')
+        self.assertEqual((await s.accept_slide(b, 'window'))['status'], 'error')
+        self.assertEqual((await s.accept_slide(b, 'window'))['status'], 'known')
+        self.assertEqual(s.slide_summaries, {1: 'Идея'})
+        with patch.object(s, 'broadcast', wraps=s.broadcast) as broadcast:
+            self.assertEqual(await s.retry_slide(2, b, 'window'), {'status': 'known', 'slide_id': 1})
+            broadcast.assert_awaited_with({'type': 'slide_removed', 'id': 2})
+        self.assertEqual([sld['id'] for sld in s.orch.slides], [1])
+        self.assertEqual((await s.accept_slide(b, 'window'))['slide_id'], 1)
+        self.assertEqual(len(s.ai.calls), 3)
 
     async def test_long_final_assembly_preserves_manual_note_and_audio(self):
         s, o = self.s, self.o
