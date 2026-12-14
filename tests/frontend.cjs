@@ -101,6 +101,17 @@ for(const file of ['vendor/marked.umd.js','vendor/purify.min.js','vendor/katex.m
  resolveFrame({id:'window:7:0',name:'PowerPoint',image:'late'});
  await frame;
  assert(!requests.some(([p])=>p==='/api/slide'));
+ await ws.emit({type:'state',state:'SAVING'});
+ assert($('save-button').disabled);assert($('cancel-button').disabled);
+ assert.equal($('transcript').value,'');
+ await ws.emit({type:'state',state:'STOPPED'});
+ await ws.emit({type:'error',message:'Черновик сохранён на диске.'});
+ assert(!$('save-button').disabled);assert.equal($('save-button').textContent,'Повторить сохранение');
+ assert($('transcript').disabled);assert($('toast').textContent.includes('Черновик'));
+ await $('save-confirm').onclick();
+ assert.equal(requests.filter(([p,o])=>p==='ws' && o.command==='save').at(-1)[1].manual,'');
+ await ws.emit({type:'state',state:'IDLE'});
+ assert(!$('start-button').disabled);
  console.log('PASS: Markdown/table/math/XSS, instant draft, manual notes, independent Q&A, slide selection, scroll retention, library categories, read-only variants, local preview');
  dom.window.close();
  // Main-process IPC contract: self windows excluded, only listed ids capturable, no whole-screen fallback.

@@ -8,6 +8,7 @@ import os
 import queue
 import uuid
 from contextlib import asynccontextmanager
+from copy import copy
 from pathlib import Path
 from typing import Literal
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
@@ -15,10 +16,11 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel, Field
-from typing_extensions import TypedDict
 from src.config import DEFAULT_DIR
 from src.llm.client import LLMClient
-from src.server.orchestrator import BACKLOG_THRESHOLD, AppState, NormalizationError, NotePart, Orchestrator, QAPair
+from src.server.orchestrator import BACKLOG_THRESHOLD, AppState, Orchestrator
+from src.server.lecture_snapshot import LectureSnapshot, PendingFrame
+from src.server.final_assembly import Generations, compress_both
 from src.server.conspect_storage import ConspectStorage, atomic_write
 from src.server.note_builder import NoteBuilder
 from src.server import user_profile
@@ -30,33 +32,6 @@ ALLOWED_ORIGINS = {'http://127.0.0.1:8000', 'http://localhost:8000'}
 
 MAX_LECTURE_SECONDS = 7200
 MAX_SLIDES = 50
-
-class DraftEntry(TypedDict):
-    text: str
-    source: Literal['audio', 'manual']
-    at: float
-
-class DraftBlock(DraftEntry):
-    id: int
-
-class DraftSlide(TypedDict):
-    id: int
-    title: str
-    description: str
-    status: Literal['ready', 'error']
-
-class LectureDraft(BaseModel):
-    id: str = Field(pattern=r'^[0-9a-f]{32}$')
-    title: str
-    topic: str
-    raw_entries: list[str]
-    blocks: list[DraftBlock]
-    parts: list[NotePart]
-    pending: list[DraftEntry]
-    tail: str
-    tail_at: float
-    slides: list[DraftSlide]
-    pairs: list[QAPair]
 
 class Session:
     def __init__(self):
@@ -77,15 +52,18 @@ class Session:
         self.saving = False
         self.deadline_task = None
         self.deadline = 0.0
+        self.frozen = None
+        self.pending_frame = None
+        self.saved_frame = None
+        self.saved_audio = None
         self.prepared = None
-        self.save_id = None
         self.draft_id = None
         self.save_title = self.save_topic = ''
         self.capture_audio = False
         self.source_name = ''
         self.screen_enabled = False
         self.restore_draft()
-        self.orch.on_state_change(lambda old,new: self.broadcast({'type':'state','state':self.ui_state()}))
+        # Broadcast transitions in command order, never as background callbacks.
         self.orch.on_note_update(lambda data: self.broadcast({'type':'note_update', **data}))
         self.orch.on_qa_update(lambda pairs: self.broadcast({'type':'qa','pairs':pairs}))
         self.orch.on_warning(self.notice)
@@ -96,20 +74,23 @@ class Session:
         return {'type':'snapshot', 'state':self.ui_state(), **self.orch.snapshot(),
                 'slides':self.orch.slides, 'pairs':[vars(p) for p in self.orch.qa_pairs],
                 'audio':self.capture_audio, 'screen':self.screen_enabled, 'source_name':self.source_name,
-                'save_title':self.save_title, 'save_topic':self.save_topic}
+                'save_title':self.save_title, 'save_topic':self.save_topic,
+                'lost_media': bool(self.frozen and self.frozen.media_pending
+                                   and not (self.saved_audio or self.saved_frame))}
 
     def restore_draft(self):
         path = self.storage.draft_path
         try:
             if path.is_symlink():
                 raise OSError('Recovery draft must be a local file')
-            draft = LectureDraft.model_validate_json(path.read_bytes())
+            draft = LectureSnapshot.model_validate_json(path.read_bytes())
             if self.storage.bundle(draft.id).is_dir():
-                # The full note was already published before a previous shutdown.
-                self.storage.metadata(draft.id)
-                self.draft_id = draft.id
-                self.remove_saved_draft()
-                return
+                if self.complete_bundle(draft.id):
+                    self.draft_id = draft.id
+                    self.remove_saved_draft()
+                    return
+                # Preserve a partial old bundle and the recoverable input.
+                draft.id = uuid.uuid4().hex
         except FileNotFoundError:
             return
         except (OSError, ValueError):
@@ -117,24 +98,31 @@ class Session:
             return
         self.draft_id = draft.id
         self.save_title, self.save_topic = draft.title, draft.topic
-        self.orch.restore_stopped(draft)
+        draft.slides = [item for item in draft.slides if item['status'] == 'ready']
+        draft.pairs = [q for q in draft.pairs if q.status == 'ready' and q.answer.strip()]
+        draft.raw_entries.clear()
+        self.frozen = draft
+        self.orch.restore_stopped(draft.model_copy(deep=True))
+
+    def complete_bundle(self, name):
+        try:
+            meta = self.storage.metadata(name)
+            return (meta['status'] == 'ready' and
+                    all(self.storage.read(name, mode).partition('\n')[2].strip()
+                        for mode in ('full', 'short', 'super')))
+        except (OSError, ValueError):
+            return False
 
     def write_draft(self):
         path = self.storage.draft_path
         if path.is_symlink():
             raise OSError('Recovery draft must be a local file')
         if path.exists() and self.draft_id is None:
-            previous = LectureDraft.model_validate_json(path.read_bytes())
-            # A stale draft is safe to replace only if its full note is already on disk.
-            self.storage.metadata(previous.id)
-        o = self.orch
-        draft = LectureDraft(id=self.draft_id or uuid.uuid4().hex,
-                             title=self.save_title, topic=self.save_topic,
-                             raw_entries=o.raw_entries, blocks=o.blocks, parts=o.parts,
-                             pending=sorted(o.deferred + o.pending, key=lambda e: e['at']), tail=o.tail, tail_at=o.tail_at,
-                             slides=o.slides, pairs=o.qa_pairs)
-        atomic_write(path, draft.model_dump_json())
-        self.draft_id = draft.id
+            previous = LectureSnapshot.model_validate_json(path.read_bytes())
+            if not self.complete_bundle(previous.id):
+                raise OSError('Обнаружен другой несохранённый черновик')
+        atomic_write(path, self.frozen.model_dump_json())
+        self.draft_id = self.frozen.id
 
     def remove_saved_draft(self):
         if self.draft_id is None:
@@ -190,7 +178,7 @@ class Session:
         if audio is None: audio = os.getenv('CAPTURE_MODE','text') == 'system'
         if audio and os.name != 'nt': raise ValueError('Системный звук поддерживается на Windows')
         await self.orch.reset()
-        self.save_id = None
+        self.frozen = self.saved_frame = self.saved_audio = self.pending_frame = None
         self.save_title = self.save_topic = ''
         self.prepared = None
         self.capture_audio = audio
@@ -208,6 +196,7 @@ class Session:
         self.deadline = self.orch.started_at + MAX_LECTURE_SECONDS
         self.deadline_task = asyncio.create_task(self._finish_at_deadline())
         try:
+            await self.broadcast({'type': 'state', 'state': self.ui_state()})
             if audio:
                 from src.utils.audio.stt_engine import STTEngine
                 from src.utils.audio.audio_capture import SystemAudioCapture
@@ -233,6 +222,7 @@ class Session:
         except Exception:
             await self.stop_capture()
             await self.orch.cancel()
+            await self.broadcast({'type': 'state', 'state': self.ui_state()})
             raise
 
     def _drain_stt(self, inbox):
@@ -246,6 +236,12 @@ class Session:
 
     async def stop_capture(self, *, keep_text=False):
         self.accepting = False
+        # freeze_audio synchronises with the callback BEFORE we drain the inbox.
+        if keep_text and self.stt:
+            self.saved_audio = self.stt.freeze_audio()
+        if keep_text:
+            self.saved_frame = self.pending_frame
+        self.pending_frame = None
         self.slide_summaries.clear()
         self.tracker = None
         timer, self.deadline_task = self.deadline_task, None
@@ -265,7 +261,7 @@ class Session:
             self.incoming.task_done()
         audio, stt = self.audio, self.stt
         self.audio = self.stt = None
-        if stt:
+        if stt and not keep_text:
             stt.request_abort()
         for device in (audio, stt):
             if device:
@@ -280,8 +276,10 @@ class Session:
         if self.draft_id is not None:
             self.storage.draft_path.unlink(missing_ok=True)
             self.draft_id = None
-        self.save_id = None
+        self.frozen = self.saved_frame = self.saved_audio = self.pending_frame = None
         self.prepared = None
+        if not self.saving:
+            await self.broadcast({'type': 'state', 'state': self.ui_state()})
 
     async def accept_slide(self, image, source):
         if not self.recording() or not self.screen_enabled: raise ValueError('Захват слайдов не включён')
@@ -294,7 +292,11 @@ class Session:
             with self.orch.live_operation():
                 async with self.slide_lock:
                     self.orch.check_generation(generation)
-                    return await operation(generation, *args)
+                    try:
+                        return await operation(generation, *args)
+                    finally:
+                        if self.orch.generation == generation:
+                            self.pending_frame = None
         except asyncio.CancelledError:
             if generation == self.orch.generation:
                 raise
@@ -303,10 +305,11 @@ class Session:
     async def _describe_new(self, generation, image, source):
         if not self.accepting: return {'status':'stopped'}
         if len(self.orch.slides) >= MAX_SLIDES: return {'status': 'limit'}
+        slide_id = max((s['id'] for s in self.orch.slides), default=0) + 1
+        self.pending_frame = PendingFrame(image, source, copy(self.tracker), dict(self.slide_summaries), slide_id)
         status, known, signature = await asyncio.to_thread(self.tracker.inspect, image, source)
         self.orch.check_generation(generation)
         if status != 'new': return {'status':status,'slide_id':known}
-        slide_id = max((s['id'] for s in self.orch.slides), default=0) + 1
         slide = {'id': slide_id, 'title': f'Слайд {slide_id}'}
         return await self._describe_frame(generation, image, signature, slide)
 
@@ -318,6 +321,8 @@ class Session:
         slide = next((s for s in self.orch.slides if s['id'] == slide_id), None)
         if slide is None: raise ValueError('Слайд не найден')
         if slide['status'] != 'error': return {'status': slide['status']}
+        self.pending_frame = PendingFrame(image, source, copy(self.tracker), dict(self.slide_summaries),
+                                          slide_id, retry=True)
         signature = await asyncio.to_thread(self.tracker.identify, image)
         self.orch.check_generation(generation)
         old_signature = self.tracker.failed_frames[slide_id]
@@ -328,6 +333,7 @@ class Session:
     async def _describe_frame(self, generation, image, signature, slide):
         slide_id = slide['id']
         retry = slide.get('status') == 'error'
+        self.pending_frame.inspected = True
         try:
             result = await VisionProcessor(self.ai).describe_slide(image, dict(self.slide_summaries))
         except Exception:
@@ -343,6 +349,7 @@ class Session:
                 if retry:
                     self.tracker.redirect(slide_id, result.duplicate_of)
                     self.orch.slides.remove(slide)
+                    self.pending_frame = None
                     await self.broadcast({'type': 'slide_removed', 'id': slide_id})
                 return {'status': 'known', 'slide_id': result.duplicate_of}
             self.slide_summaries[slide_id] = result.summary
@@ -351,51 +358,115 @@ class Session:
         self.tracker.remember(signature, slide_id)
         if not retry:
             self.orch.slides.append(slide)
+        self.pending_frame = None
         await self.broadcast({'type': 'slide', 'slide': dict(slide)})
         return {'status': slide['status'], 'slide_id': slide_id}
 
+    async def _finish_media(self):
+        snap = self.frozen
+        if snap.media_pending and not (self.saved_audio or self.saved_frame):
+            await self.notice('После перезапуска доступен текст. Необработанные звук и кадр хранились только в памяти.')
+            snap.media_pending = False
+        if self.saved_audio:
+            await self.notice('Распознаём оставшийся звук…')
+            engine, pending = self.saved_audio
+            for ids, buffer in engine._buffers(list(pending.items())):
+                text = await asyncio.to_thread(engine.transcribe_buffer, buffer)
+                if text.strip():
+                    snap.pending.append(dict(text=text.strip(), source='audio',
+                                             at=snap.cutoff))
+                for key in ids:
+                    pending.pop(key)
+                self.write_draft()
+            self.saved_audio = None
+            snap.media_pending = bool(self.saved_frame)
+            self.write_draft()
+        if self.saved_frame:
+            await self.notice('Завершаем описание слайда…')
+            slide = await self.saved_frame.complete(self.ai)
+            if slide:
+                snap.slides.append(slide)
+                snap.slides.sort(key=lambda s: s['id'])
+            self.saved_frame = None
+            snap.media_pending = False
+            self.write_draft()
+
     async def save(self, title=None, topic=None):
+        if self.saving or self.orch.state not in (AppState.CONSPECTING, AppState.STOPPED):
+            raise ValueError('Нет активной лекции для сохранения')
         if title is not None:
             self.save_title = title
         if topic is not None:
             self.save_topic = topic
         self.saving = True
-        self.accepting = False
+        stage = 'Остановка записи'
         try:
-            await self.stop_capture(keep_text=True)
-            self.orch.slides[:] = [s for s in self.orch.slides if s['status'] == 'ready']
-            try:
-                body = await self.orch.finalize()
-            except NormalizationError as error:
-                try:
-                    self.write_draft()
-                except (OSError, ValueError) as write_error:
-                    log.warning('Could not write lecture draft: %s', type(write_error).__name__)
-                    raise RuntimeError(f'{error} Черновик остался в памяти. Проверьте доступ к папке и повторите сохранение.') from error
-                raise RuntimeError(f'{error} Черновик сохранён на диске. Повторите сохранение после восстановления GigaChat.') from error
-            if not body.strip() and not self.orch.slides and not self.orch.qa_pairs:
+            if self.frozen is None:
+                # stop_capture has no suspension point. All accepted text, the
+                # generation change and the deep copy share one event-loop turn.
+                await self.stop_capture(keep_text=True)
+                self.orch._interrupt()
+                self.frozen = LectureSnapshot.capture(
+                    self.orch, self.save_title, self.save_topic, bool(self.saved_frame or self.saved_audio))
+            snap = self.frozen
+            if (snap.title, snap.topic) != (self.save_title, self.save_topic):
+                self.prepared = None
+                snap.labels = None
+                snap.title, snap.topic = self.save_title, self.save_topic
+            self.orch._set_state(AppState.FINALIZING)
+            await self.broadcast({'type': 'state', 'state': 'SAVING'})
+            if not snap.has_material():
                 await self.cancel()
                 raise ValueError('Нет текста или слайдов для сохранения. Можно начать новую запись.')
-            builder = NoteBuilder(self.ai, self.storage, self.notice)
+            stage = 'Запись черновика'
+            self.write_draft()
+            stage = 'Завершение обработки звука и слайдов'
+            await self._finish_media()
+            if not snap.has_material():
+                await self.cancel()
+                raise ValueError('Нет текста или слайдов для сохранения. Можно начать новую запись.')
+            runner = Generations(self.ai, snap.cache, self.write_draft)
             if self.prepared is None:
-                await self.notice('Обработка завершена. Готовим полный конспект…')
-                self.prepared = await builder.prepare(body, self.orch.parts, self.orch.transcript(),
-                                                      self.orch.slides, self.orch.qa_pairs,
-                                                      self.save_title, self.save_topic)
-            if self.save_id is None:
-                self.save_id = self.storage.create(**self.prepared, name=self.draft_id)
-                self.remove_saved_draft()
-            await builder.variants(self.save_id)
-            meta = self.storage.metadata(self.save_id)
-            result = {'id':self.save_id,'content':self.storage.read(self.save_id),'title':meta['title'],'meta':meta}
-            await self.broadcast({'type':'saved', **result})
-            self.saving = False
+                stage = 'Итоговая сборка'
+                await self.notice('Собираем конспект и проверяем оставшуюся речь…')
+                body, pairs, review = await snap.assemble(runner)
+                builder = NoteBuilder(self.ai, self.storage, self.notice)
+                title, topic = snap.labels or (snap.title, snap.topic)
+                self.prepared = await builder.prepare(body, snap.slides, pairs, title, topic, review)
+                snap.labels = self.prepared['title'], self.prepared['topic']
+                self.write_draft()
+            stage = 'Создание сжатых вариантов'
+            await self.notice('Готовим сжатый и суперсжатый варианты…')
+            variants = await compress_both(runner, self.prepared['full'], self.prepared['title'])
+            stage = 'Запись трёх вариантов'
+            if not self.complete_bundle(snap.id):
+                self.storage.create(**self.prepared, variants=variants, name=snap.id)
+            if not self.complete_bundle(snap.id):
+                raise OSError('Не удалось проверить сохранённые файлы')
+            meta = self.storage.metadata(snap.id)
+            result = {'id': snap.id, 'content': self.storage.read(snap.id), 'title': meta['title'], 'meta': meta}
+            self.remove_saved_draft()
+            await self.broadcast({'type': 'saved', **result})
+            self.frozen = self.prepared = None
             await self.orch.reset()
-            self.prepared = None
             return result
+        except Exception as error:
+            if self.orch.state == AppState.IDLE:
+                raise
+            self.orch._set_state(AppState.STOPPED)
+            if self.frozen and self.draft_id == self.frozen.id:
+                recovery = 'Черновик сохранён на диске.'
+            else:
+                recovery = 'Черновик остался в памяти. Проверьте доступ к папке.'
+            if self.saved_audio or self.saved_frame:
+                recovery += ' Незавершённые звук или кадр доступны до закрытия приложения.'
+            detail = str(error) if isinstance(error, (ValueError, RuntimeError, OSError)) else type(error).__name__
+            detail = detail.rstrip('.')
+            raise RuntimeError(f'{stage}: {detail}. {recovery} Повторите сохранение.') from error
         finally:
             self.saving = False
-            await self.broadcast({'type':'state','state':self.ui_state()})
+            await self.broadcast({'type': 'state', 'state': self.ui_state()})
+
 
 @asynccontextmanager
 async def lifespan(app):

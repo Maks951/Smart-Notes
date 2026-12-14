@@ -18,9 +18,17 @@ async def main():
             await receive_until('snapshot')
             await ws.send(json.dumps({'command':'start'}))
             await receive_until('status')
-            r=await http.post('/api/text',json={'text':'Тест: сила тока I = U / R.'});r.raise_for_status()
+            r=await http.post('/api/text',json={'text':'Тест: сила тока I = U / R.', 'source':'audio'});r.raise_for_status()
             await ws.send(json.dumps({'command':'save','title':'Smoke test'}))
+            assert (await receive_until('state'))['state']=='SAVING'
             saved=await receive_until('saved')
+            assert saved['meta']['available_modes']==['full','short','super']
+            assert saved['meta']['status']=='ready'
+            assert (await receive_until('state'))['state']=='IDLE'
+            for mode in ('short','super'):
+                r=await http.get('/api/conspects/'+saved['id'], params={'mode':mode})
+                r.raise_for_status()
+                assert r.json()['content'].strip()
             stored=(await http.get('/api/conspects/'+saved['id'])).json()
             assert 'I = U / R' in stored['content']
             assert any(n['id']==saved['id'] for n in (await http.get('/api/conspects')).json())

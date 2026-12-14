@@ -9,10 +9,11 @@ from tempfile import TemporaryDirectory
 
 MODES = ('full', 'short', 'super')
 FIELDS = {'title': 'Название', 'topic': 'Тема', 'created_at': 'Дата',
-          'status': 'Состояние', 'review': 'Сверка с речью'}
+          'status': 'Состояние', 'review': 'Проверка фактов'}
 PERSONAL_HEADING = '## Дополнения пользователя'
 STATES = {'processing': 'Создаются варианты', 'ready': 'Готово', 'partial': 'Есть неполные варианты',
-          'passed': 'Выполнена', 'failed': 'Не удалась', 'not_applicable': 'Нет речи для сверки'}
+          'inline': 'Проверка ИИ при оформлении', 'mock': 'Демонстрация без проверки',
+          'legacy': 'Часть материала из предыдущей версии', 'passed': 'Выполнена', 'failed': 'Не удалась', 'not_applicable': 'Нет речи для сверки'}
 
 
 def atomic_write(path, text):
@@ -58,16 +59,25 @@ class ConspectStorage:
             lines.append(f'- {label}: {value}')
         return '\n'.join(lines) + '\n\n' + PERSONAL_HEADING + '\n' + meta.get('additions', '\n')
 
-    def create(self, full, title='Лекция', topic='Без темы', review='not_applicable', *, name=None):
+    def create(self, full, title='Лекция', topic='Без темы', review='not_applicable', *, name=None, variants=None):
         name = uuid.uuid4().hex if name is None else name
         destination = self.bundle(name)
         meta = dict(title=clean_label(title, 'Лекция'), topic=clean_label(topic, 'Без темы'),
                     created_at=datetime.now().isoformat(timespec='seconds'), status='processing', review=review)
-        # The library only sees a note once both required files exist.
+        if variants is not None:
+            if set(variants) != {'short', 'super'}:
+                raise ValueError('Нужны оба режима сжатия')
+            for text in [full, *variants.values()]:
+                if not isinstance(text, str) or not text.partition('\n')[2].strip():
+                    raise ValueError('Пустой вариант конспекта')
+            meta['status'] = 'ready'
+        # Publish one directory on the same filesystem; no visible half-written bundle.
         with TemporaryDirectory(dir=self.base_dir) as temp:
             staged = Path(temp) / 'note'
             staged.mkdir()
             atomic_write(staged / 'full.md', full)
+            for mode, text in (variants or {}).items():
+                atomic_write(staged / (mode + '.md'), text)
             atomic_write(staged / 'metadata.md', self._meta_text(meta))
             staged.rename(destination)
         return name
@@ -76,6 +86,8 @@ class ConspectStorage:
         text = self._file(name, 'metadata.md').read_text(encoding='utf-8')
         header, marker, additions = text.partition('\n' + PERSONAL_HEADING + '\n')
         fields = dict(line[2:].split(': ', 1) for line in header.splitlines() if line.startswith('- ') and ': ' in line)
+        if 'Сверка с речью' in fields:
+            fields.setdefault('Проверка фактов', fields['Сверка с речью'])
         if not marker or any(label not in fields for label in FIELDS.values()):
             raise ValueError('Повреждены метаданные конспекта')
         meta = {key: fields[label] for key, label in FIELDS.items()}

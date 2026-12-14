@@ -38,13 +38,17 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             return 'Запоздалый результат'
 
         async def chat(prompt, image=None):
-            if prompt.startswith('[TASK:answer]'):
+            if prompt.startswith('[TASK:answer]') and not answer_seen.is_set():
                 return await late_result(answer_seen)
             return await original(prompt, image)
 
         s.ai.chat = chat
+        async def describe(*_):
+            if not slide_seen.is_set():
+                return await late_result(slide_seen)
+            return SlideDescription('Координаты вектора', 'Вектор', None)
         with patch.object(s.tracker, 'inspect', return_value=('new', None, (b'frame', [1]))), \
-             patch.object(server.VisionProcessor, 'describe_slide', lambda *_: late_result(slide_seen)):
+             patch.object(server.VisionProcessor, 'describe_slide', describe):
             slide = asyncio.create_task(s.accept_slide(b'frame', 'window'))
             await asyncio.wait_for(slide_seen.wait(), 2)
             await s.orch.ingest_text('Что такое вектор?')
@@ -57,8 +61,8 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('Что такое вектор?', result['content'])
                 self.assertIn('Личная пометка', result['content'])
                 self.assertNotIn('Запоздалый результат', result['content'])
-                self.assertNotIn('## Слайды', result['content'])
-                self.assertNotIn('## Вопросы', result['content'])
+                self.assertIn('Координаты вектора', result['content'])
+                self.assertIn('## Вопросы', result['content'])
                 await s.start(audio=False)
             finally:
                 release.set()
@@ -70,7 +74,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         s = self.session
         await s.start(audio=False)
         await s.incoming.put(('Новая речь.', 'audio'))
-        s.ai.replies = ['invalid json']
+        s.ai.replies = ['invalid json'] * 2
         with self.assertRaisesRegex(RuntimeError, 'JSON.*Черновик сохранён на диске'):
             await s.save()
         self.assertEqual(s.orch.state, AppState.STOPPED)
@@ -86,7 +90,6 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         s = self.session
         await s.start(audio=False)
         await s.incoming.put(('Новая речь.', 'audio'))
-        s.ai.replies = ['invalid json']
         with patch.object(server, 'atomic_write', side_effect=PermissionError('read-only')):
             with self.assertRaisesRegex(RuntimeError, 'Черновик остался в памяти'):
                 await s.save()
@@ -95,13 +98,12 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         result = await s.save()
         self.assertIn('Новая речь.', result['content'])
 
-    async def test_session_publishes_processed_text_and_reviews_only_voice(self):
+    async def test_final_checks_only_unfinished_voice_inline(self):
         s = self.session
         await s.start(audio=False)
-        raw, normalized, corrected = 'RAW исходная речь.', 'Нормализованное значение.', 'Уточнённое значение.'
+        raw, corrected = 'RAW исходная речь.', 'Уточнённое значение.'
         s.ai.replies = [
-            json.dumps({'audio': {'0': normalized}}),
-            json.dumps({'corrections': {'0': corrected}}),
+            json.dumps({'audio': {'0': corrected}}),
             json.dumps({'title':'Значение', 'category':'Тема'}),
         ]
         await s.incoming.put((raw, 'audio'))
@@ -115,19 +117,23 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         labels = next(p for p in s.ai.calls if p.startswith('[TASK:labels]'))
         self.assertIn(corrected, labels)
         self.assertNotIn(raw, labels)
-        review = next(p for p in s.ai.calls if p.startswith('[TASK:review]'))
-        self.assertIn(raw, review)
-        self.assertIn(normalized, review)
-        self.assertNotIn('Личная запись.', review)
+        final = next(p for p in s.ai.calls if p.startswith('[TASK:final]'))
+        self.assertIn('проверь факты', final)
+        self.assertIn(raw, final)
+        self.assertNotIn('Личная запись.', final)
+        self.assertFalse(any('[TASK:review]' in p for p in s.ai.calls))
 
-    async def test_disk_retry_keeps_prepared_review(self):
+    async def test_disk_retry_keeps_prepared_variants(self):
         s = self.session
         await s.start(audio=False)
         await s.incoming.put(('Текст для сверки.', 'audio'))
         with patch.object(s.storage, 'create', side_effect=OSError('disk')):
-            with self.assertRaises(OSError): await s.save()
+            with self.assertRaisesRegex(RuntimeError, 'disk'): await s.save()
+        self.assertEqual(s.orch.state, AppState.STOPPED)
+        self.assertTrue(s.storage.draft_path.is_file())
+        calls = list(s.ai.calls)
         await s.save()
-        self.assertEqual(sum(p.startswith('[TASK:review]') for p in s.ai.calls), 1)
+        self.assertEqual(s.ai.calls, calls)
         self.assertEqual(len(s.storage.list_all()), 1)
 
     async def test_large_batch_pair_merges_and_no_second_edit(self):
@@ -212,7 +218,7 @@ class LibraryTests(unittest.TestCase):
                 draft_path = server.app.state.session.storage.draft_path
                 saved_draft = draft_path.read_text(encoding='utf-8')
 
-            processed = json.dumps({'audio': {'1': 'Готовая реплика.'}})
+            processed = json.dumps({'audio': {'0': 'Готовая реплика.'}})
             with patch.object(server, 'LLMClient', return_value=ScriptAI([processed])), TestClient(server.app) as client:
                 with client.websocket_connect('/ws', headers={'origin': origin}) as ws:
                     self.assertEqual(ws.receive_json()['state'], 'IDLE')

@@ -106,7 +106,7 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         await self.o.ingest_text('Незаконченный важный')
         await self.o.process_now()
         await self.o.ingest_text('Не забыть доказательство','manual')
-        self.ai.replies = [json.dumps({'audio': {'0': None}})]
+        self.ai.replies = [json.dumps({'audio': {'0': {'skip':'fragment'}}})]
         result=await self.o.finalize()
         self.assertNotIn('Незаконченный важный',result)
         self.assertIn('Моя заметка',result)
@@ -130,13 +130,13 @@ class BundleTests(unittest.IsolatedAsyncioTestCase):
         self.tmp=tempfile.TemporaryDirectory();self.s=ConspectStorage(self.tmp.name);self.ai=ScriptAI();self.notice=AsyncMock()
         self.builder=NoteBuilder(self.ai,self.s,self.notice)
     async def asyncTearDown(self):self.tmp.cleanup()
-    async def test_exactly_one_review_and_three_persisted_variants(self):
+    async def test_no_separate_review_and_three_persisted_variants(self):
         body='Закон Ома: I = U / R.'
         parts=[NotePart([('audio', body)], 0)]
-        prepared=await self.builder.prepare(body,parts,body,[],[],title='Закон Ома',topic='Физика')
+        prepared=await self.builder.prepare(body,[],[],title='Закон Ома',topic='Физика')
         name=self.s.create(**prepared)
         await self.builder.variants(name)
-        self.assertEqual(sum('[TASK:review]' in p for p in self.ai.calls),1)
+        self.assertEqual(sum('[TASK:review]' in p for p in self.ai.calls),0)
         self.assertEqual(self.s.metadata(name)['available_modes'],['full','short','super'])
         before=len(self.ai.calls)
         for _ in range(3):
@@ -147,7 +147,7 @@ class BundleTests(unittest.IsolatedAsyncioTestCase):
         restarted=ConspectStorage(self.tmp.name)
         self.assertEqual(restarted.list_all()[0]['topic'],'Физика')
     async def test_slide_only_note_uses_descriptions_for_auto_title(self):
-        prepared=await self.builder.prepare('',[],'',[{'description':'Матрицы и определители.','status':'ready'}],[])
+        prepared=await self.builder.prepare('',[{'description':'Матрицы и определители.','status':'ready'}],[])
         name=self.s.create(**prepared)
         prompt=next(p for p in self.ai.calls if '[TASK:labels]' in p)
         self.assertIn('Матрицы и определители.',prompt)
@@ -163,12 +163,12 @@ class BundleTests(unittest.IsolatedAsyncioTestCase):
         await self.builder.variants(name)
         self.assertEqual(len(self.ai.calls)-before,1)
         self.assertEqual(self.s.metadata(name)['status'],'ready')
-    async def test_review_and_label_failures_preserve_processed_body(self):
+    async def test_label_failure_preserves_processed_body(self):
         body='Оформленное определение.'; raw='Сырая речь.'
-        self.ai.replies=[LLMError('no review'), LLMError('no labels')]
-        prepared=await self.builder.prepare(body,[NotePart([('audio',body)],0)],raw,[],[])
+        self.ai.replies=[LLMError('no labels')]
+        prepared=await self.builder.prepare(body,[],[],review='inline')
         name=self.s.create(**prepared)
-        self.assertEqual(self.s.metadata(name)['review'],'failed')
+        self.assertEqual(self.s.metadata(name)['review'],'inline')
         self.assertIn(body,self.s.read(name))
         self.assertNotIn(raw,self.s.read(name))
         labels=json.loads(self.ai.calls[-1].split('DATA_JSON:\n')[1])

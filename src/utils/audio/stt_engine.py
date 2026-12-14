@@ -3,11 +3,12 @@ from __future__ import annotations
 import logging
 import queue
 import threading
-import time
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 import numpy as np
-from faster_whisper import WhisperModel
+
+if TYPE_CHECKING:
+    from faster_whisper import WhisperModel
 
 log = logging.getLogger(__name__)
 
@@ -49,6 +50,11 @@ class STTEngine:
         self.beam_size = beam_size
 
         self.audio_queue: queue.Queue = queue.Queue()
+        # The worker may already have taken a chunk out of audio_queue.
+        # Keep the same array by reference until its text is handed off.
+        self._handoff = threading.Lock()
+        self._unconfirmed = {}
+        self._sequence = 0
         self._model: Optional[WhisperModel] = None
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
@@ -58,6 +64,7 @@ class STTEngine:
 
     def _load_model(self) -> WhisperModel:
         if self._model is None:
+            from faster_whisper import WhisperModel
             log.info("Loading Faster-Whisper model '%s' (%s/%s)",
                      self.model_size, self.device, self.compute_type)
             self._model = WhisperModel(
@@ -76,7 +83,12 @@ class STTEngine:
         elif chunk.ndim != 1:
             raise ValueError("Audio chunk must be a 1D or 2D NumPy array")
         if chunk.size:
-            self.audio_queue.put(np.ascontiguousarray(chunk))
+            with self._handoff:
+                if self._stop_event.is_set():
+                    return
+                self._sequence += 1
+                self._unconfirmed[self._sequence] = np.array(chunk, copy=True, order="C")
+                self.audio_queue.put((self._sequence, self._unconfirmed[self._sequence]))
 
     def transcribe_buffer(self, audio_buffer: np.ndarray) -> str:
         """Transcribe a complete mono float32 buffer and return Python str."""
@@ -93,71 +105,65 @@ class STTEngine:
         # segments is a generator; consume it before returning.
         return " ".join(segment.text.strip() for segment in segments).strip()
 
-    def transcribe_loop(self) -> None:
-        chunks: list[np.ndarray] = []
-        buffered_samples = 0
-        silence_samples = 0
-        last_activity = time.monotonic()
-
-        while True:
-            try:
-                item = self.audio_queue.get(timeout=0.1)
-            except queue.Empty:
-                item = None
-
-            if self._abort.is_set() or item is self._SENTINEL:
-                break
-            if item is not None:
-                chunks.append(item)
-                buffered_samples += item.size
-                rms = float(np.sqrt(np.mean(np.square(item, dtype=np.float64))))
-                if rms < self.silence_rms_threshold:
-                    silence_samples += item.size
-                else:
-                    silence_samples = 0
-                    last_activity = time.monotonic()
-
-            if not chunks:
-                if self._stop_event.is_set() and self.audio_queue.empty():
-                    break
-                continue
-
-            duration = buffered_samples / self.sample_rate
-            silence_duration = silence_samples / self.sample_rate
-            should_transcribe = (
-                duration >= self.max_buffer_seconds
-                or (
-                    duration >= self.min_buffer_seconds
-                    and silence_duration >= self.silence_seconds
-                )
-            )
-            # During shutdown, flush the remaining audio.
-            if self._stop_event.is_set() and self.audio_queue.empty():
-                should_transcribe = True
-
-            if should_transcribe:
-                audio_buffer = np.concatenate(chunks)
-                chunks.clear()
-                buffered_samples = 0
-                silence_samples = 0
-                try:
-                    text = self.transcribe_buffer(audio_buffer)
-                    if text and not self._abort.is_set():
-                        self.on_text(text)
-                except Exception as exc:
-                    self.last_error = exc
-                    log.exception("Transcription failed; continuing with next buffer")
-
-        # A final flush protects audio queued just before shutdown.
+    def _buffers(self, items):
+        """Use identical silence and duration boundaries for live and detached audio."""
+        chunks, ids = [], []
+        count = silence = 0
+        for key, item in items:
+            chunks.append(item)
+            ids.append(key)
+            count += item.size
+            rms = float(np.sqrt(np.mean(np.square(item, dtype=np.float64))))
+            silence = silence + item.size if rms < self.silence_rms_threshold else 0
+            duration = count / self.sample_rate
+            if (duration >= self.max_buffer_seconds or
+                    (duration >= self.min_buffer_seconds and
+                     silence / self.sample_rate >= self.silence_seconds)):
+                yield ids, np.concatenate(chunks)
+                chunks, ids = [], []
+                count = silence = 0
         if chunks and not self._abort.is_set():
+            yield ids, np.concatenate(chunks)
+
+    def _items(self):
+        while not self._abort.is_set():
+            item = self.audio_queue.get()
+            if item is self._SENTINEL or self._abort.is_set():
+                break
+            yield item
+
+    def transcribe_loop(self) -> None:
+        for ids, buffer in self._buffers(self._items()):
+            if self._abort.is_set():
+                return
             try:
-                text = self.transcribe_buffer(np.concatenate(chunks))
-                if text and not self._abort.is_set():
-                    self.on_text(text)
-                    pass
+                text = self.transcribe_buffer(buffer)
+                with self._handoff:
+                    if self._abort.is_set():
+                        return
+                    if text:
+                        self.on_text(text)
+                    for key in ids:
+                        self._unconfirmed.pop(key, None)
             except Exception as exc:
                 self.last_error = exc
-                log.exception("Final transcription failed")
+                log.exception("Transcription failed; audio retained for save")
+
+    def freeze_audio(self):
+        """Close the text handoff and atomically detach all unacknowledged chunks."""
+        with self._handoff:
+            self.request_abort()
+            pending, self._unconfirmed = self._unconfirmed, {}
+        if not pending:
+            return None
+        # A native decode can still be running. Never read its result or use
+        # that worker's mutable model state in the independent save operation.
+        decoder = STTEngine(model_size=self.model_size, language=self.language,
+                            device=self.device, compute_type=self.compute_type,
+                            sample_rate=self.sample_rate, min_buffer_seconds=self.min_buffer_seconds,
+                            max_buffer_seconds=self.max_buffer_seconds, silence_seconds=self.silence_seconds,
+                            silence_rms_threshold=self.silence_rms_threshold, beam_size=self.beam_size)
+        return decoder, pending
 
     def start(self) -> None:
         """Load the model and start the worker thread."""

@@ -15,6 +15,11 @@ function setState(value){
   document.querySelectorAll('.note-item').forEach(b=>b.disabled=active);
   $('save-button').disabled=saving||localBusy;$('cancel-button').disabled=saving;
   $('send-text').disabled=value!=='CONSPECTING'||localBusy;$('open-source').disabled=saving;
+  $('save-button').textContent=value==='STOPPED'?'Повторить сохранение':'Сохранить конспект';
+  $('transcript').disabled=value!=='CONSPECTING';
+  if(saving||value==='STOPPED'){
+    captureEnabled=false;captureEpoch++;
+  }
   $('save-progress').hidden=!saving;
   if(saving && !$('save-progress').textContent)$('save-progress').textContent='Собираем конспект из полученного материала…';
   if(active)show('record');else if(old!=='IDLE')show('home');
@@ -156,7 +161,8 @@ function connect(){
         if(m.state==='STOPPED'||m.state==='DONE'){
           $('note-title').value=m.save_title||'';$('note-topic').value=m.save_topic||'';
         }
-        if(m.screen && !selectedSource){$('source-status').textContent='Для продолжения захвата выбери окно заново';}
+        if(m.lost_media)toast('Восстановлен текст черновика. Звук и кадры, которые не успели обработать до перезапуска, недоступны.');
+        if(m.screen && !selectedSource && m.state==='CONSPECTING'){$('source-status').textContent='Для продолжения захвата выбери окно заново';}
       }
       if(m.type==='state'){setState(m.state);if(m.state==='SAVING'){
         $('save-modal').close();
@@ -187,7 +193,7 @@ function connect(){
       if(m.type==='error'){submittedManual=null;toast(m.message);$('consent-accept').disabled=false;$('save-confirm').disabled=false;}
       if(m.type==='saved'){
         $('save-modal').close();$('save-confirm').disabled=false;captureEnabled=false;captureEpoch++;
-        toast('Конспект сохранён: '+m.title);await refresh();
+        toast('Сохранены три варианта конспекта «'+m.title+'»');await refresh();
       }
     }catch(e){toast(e.message);}
   };

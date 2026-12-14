@@ -1,4 +1,5 @@
 """Shared parsing, conservative editing and Volodya's normalisation contract."""
+from src.server.fact_checker import FACT_RULES
 import json
 import re
 from dataclasses import dataclass
@@ -88,7 +89,7 @@ def parse_normalised(raw):
 
 
 EDIT_RULES = '''Ты редактор предоставленной записи лекции. Верни только Markdown её содержания.
-Не развивай тему самостоятельно. Не добавляй ни одного нового факта, примера, вывода,
+Помимо явно помеченных уточнений не добавляй ни одного нового факта, примера, вывода,
 определения, объяснения или ответа на вопрос. Вопросы сохраняй вопросами.
 Сохрани все существенные утверждения, числа, формулы, условия и приведённые примеры.
 Убирай смысловые повторы, бессвязные обрывки, мусор распознавания и служебные
@@ -100,7 +101,7 @@ EDIT_RULES = '''Ты редактор предоставленной запис�
 
 
 def edit_prompt(source):
-    return '[TASK:edit]\n' + EDIT_RULES + '\nDATA_JSON:\n' + json.dumps({'source': source}, ensure_ascii=False)
+    return '[TASK:edit]\n' + EDIT_RULES + FACT_RULES + '\nDATA_JSON:\n' + json.dumps({'source': source}, ensure_ascii=False)
 
 
 def plausible_edit(source, edited):
@@ -110,7 +111,8 @@ def plausible_edit(source, edited):
     except ValueError:
         return False
     # Prevent the reported one-sentence -> twelve-line expansion and loss of numbers.
-    if len(edited) > max(len(source) * 1.65, len(source) + 160):
+    extra = 250 if '**Уточнение ИИ:**' in edited else 0
+    if len(edited) > max(len(source) * 1.65, len(source) + 160) + extra:
         return False
     if len(source) >= 180 and len(edited) < len(source) * 0.55:
         return False
