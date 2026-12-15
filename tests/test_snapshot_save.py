@@ -44,16 +44,66 @@ class SnapshotSaveTests(unittest.IsolatedAsyncioTestCase):
         self.s.stt = STTEngine()
         self.s.stt.feed_audio(np.ones(400, dtype=np.float32))
         await self.s.checkpoint()
+        pcm, = self.s.storage.base_dir.glob('.smart-notes-audio-*/*.pcm')
+        first_write = pcm.stat().st_mtime_ns
         await self.s.checkpoint()
+        self.assertEqual(pcm.stat().st_mtime_ns, first_write)
+        self.assertFalse(json.loads(self.s.storage.draft_path.read_text(encoding='utf8'))['audio_chunks'])
         recovered = server.Session()
         self.assertEqual(recovered.orch.state, AppState.STOPPED)
         with patch.object(STTEngine, 'transcribe_buffer', return_value='Остаток.') as decode:
             result = await recovered.save('Тест', 'Тема')
+            await asyncio.gather(*recovered.jobs.values())
+            result['content'] = recovered.storage.read(result['id'])
+        self.assertFalse(pcm.exists())
         self.assertEqual(len(decode.call_args.args[0]), 400)
         self.assertEqual(result['content'].count('Получено.'), 1)
         self.assertEqual(result['content'].count('Остаток.'), 1)
         self.assertFalse(recovered.storage.draft_path.exists())
         await asyncio.gather(*recovered.jobs.values())
+
+    async def test_old_pcm_draft_can_finish_without_recording_again(self):
+        import base64
+        snap = server.LectureSnapshot.capture(self.o, 'Тест', 'Тема', True)
+        raw = np.linspace(-1, 1, 240, dtype=np.float32)
+        snap.audio_chunks = [(2., base64.b64encode(raw).decode('ascii'))]
+        self.s.storage.draft_path.write_text(snap.model_dump_json(), encoding='utf8')
+        recovered = server.Session()
+        with patch.object(STTEngine, 'transcribe_buffer', return_value='Фраза.') as decode:
+            result = await recovered.save()
+            await asyncio.gather(*recovered.jobs.values())
+        np.testing.assert_array_equal(decode.call_args.args[0], raw)
+        self.assertIn('Фраза.', recovered.storage.read(result['id']))
+
+    async def test_blocked_audio_is_readable_and_restart_recovers_it(self):
+        await self.o.ingest_text('Раньше.')
+        engine = self.s.stt = STTEngine()
+        engine.feed_audio(np.ones(250))
+        release = threading.Event()
+        entered = threading.Event()
+
+        def wait_for_audio(_):
+            entered.set()
+            release.wait(5)
+            return 'Поздний результат.'
+
+        try:
+            with patch.object(STTEngine, 'transcribe_buffer', side_effect=wait_for_audio):
+                result = await asyncio.wait_for(self.s.save('Курс', 'Тема'), 2)
+                self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                self.assertIn('Раньше.', self.s.storage.read(result['id']))
+                task = self.s.jobs[result['id']]
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        finally:
+            release.set()
+        restarted = server.Session()
+        with patch.object(STTEngine, 'transcribe_buffer', return_value='Остаток.'):
+            restarted.resume_audio()
+            await asyncio.gather(*restarted.jobs.values())
+        text = restarted.storage.read(result['id'])
+        self.assertEqual(text.count('Раньше.'), 1)
+        self.assertEqual(text.count('Остаток.'), 1)
 
     async def test_blocked_edit_does_not_block_local_save_or_lose_numbers(self):
         entered, release = asyncio.Event(), asyncio.Event()
@@ -282,9 +332,16 @@ class SnapshotSaveTests(unittest.IsolatedAsyncioTestCase):
         engine.feed_audio(np.ones(4))
         replies = ['Начало речи.', RuntimeError('decode failed'), 'Конец речи.']
         with patch.object(STTEngine, 'transcribe_buffer', side_effect=replies) as decode:
-            with self.assertRaisesRegex(RuntimeError, 'decode failed'):
-                await self.s.save('Тест', 'Звук')
-            result = await self.s.save()
+            result = await self.s.save('Тест', 'Звук')
+            await asyncio.gather(*self.s.jobs.values())
+            path = self.s.storage.bundle(result['id']) / 'pending.json'
+            self.assertTrue(path.is_file())
+            self.assertEqual(json.loads(path.read_text(encoding='utf8'))['audio_done'], 1)
+            restored = server.Session()
+            restored.resume_audio()
+            await asyncio.gather(*restored.jobs.values())
+            self.assertFalse(path.exists())
+            result['content'] = restored.storage.read(result['id'])
         self.assertEqual([len(c.args[0]) for c in decode.call_args_list], [10, 4, 4])
         for phrase in ('Начало речи.', 'Конец речи.'):
             self.assertEqual(result['content'].count(phrase), 1)
@@ -306,22 +363,24 @@ class SnapshotSaveTests(unittest.IsolatedAsyncioTestCase):
                 return 'Первая фраза.'
             return 'Последняя фраза.'
 
-        async def notice(message):
-            if '0%' in message:
+        async def notice(event):
+            if '0%' in event.get('message', ''):
                 release.set()
 
         with patch.object(STTEngine, 'transcribe_buffer', decode), patch.object(
-                self.s, 'notice', side_effect=notice) as status:
+                self.s, 'broadcast', side_effect=notice) as status:
             engine.start()
             engine.feed_audio(np.ones(10))
             self.assertTrue(await asyncio.to_thread(entered.wait, 1))
             engine.feed_audio(np.ones(5))
             result = await self.s.save('Тест', 'Звук')
+            await asyncio.gather(*self.s.jobs.values())
+            result['content'] = self.s.storage.read(result['id'])
         self.assertEqual(lengths, [10, 5])
         self.assertTrue(inbox.empty())
         for phrase in ('Первая фраза.', 'Последняя фраза.'):
             self.assertEqual(result['content'].count(phrase), 1)
-        messages = [call.args[0] for call in status.await_args_list if 'с аудио' in call.args[0]]
+        messages = [c.args[0]['message'] for c in status.await_args_list if c.args[0]['type'] == 'audio_progress']
         self.assertEqual([m.split(' · ')[1] for m in messages], ['0%', '66%', '100%'])
 
     async def test_inflight_audio_recognized_once_and_late_result_ignored(self):
@@ -335,6 +394,7 @@ class SnapshotSaveTests(unittest.IsolatedAsyncioTestCase):
             release.wait(5)
             return 'Запоздалая копия.'
 
+        engine.HANDOFF_TIMEOUT = 0.1
         engine.transcribe_buffer = blocked
         with patch.object(engine, '_load_model', return_value=object()):
             engine.start()
@@ -345,6 +405,9 @@ class SnapshotSaveTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(STTEngine, 'transcribe_buffer',
                               side_effect=['Последние слова.', 'Завершение.']) as decode:
                 result = await asyncio.wait_for(self.s.save('Тест', 'Звук'), 2)
+                self.assertTrue(result['meta']['audio_pending'])
+                await asyncio.gather(*self.s.jobs.values())
+                result['content'] = self.s.storage.read(result['id'])
                 self.assertEqual([len(c.args[0]) for c in decode.call_args_list], [10, 3])
             self.assertEqual(result['content'].count('Последние слова.'), 1)
             self.assertEqual(result['content'].count('Завершение.'), 1)

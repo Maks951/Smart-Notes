@@ -59,7 +59,7 @@ class ConspectStorage:
             lines.append(f'- {label}: {value}')
         return '\n'.join(lines) + '\n\n' + PERSONAL_HEADING + '\n' + meta.get('additions', '\n')
 
-    def create(self, full, title='Лекция', topic='Без темы', review='not_applicable', *, name=None, variants=None):
+    def create(self, full, title='Лекция', topic='Без темы', review='not_applicable', *, name=None, variants=None, pending=None):
         name = uuid.uuid4().hex if name is None else name
         destination = self.bundle(name)
         meta = dict(title=clean_label(title, 'Лекция'), topic=clean_label(topic, 'Без темы'),
@@ -75,6 +75,8 @@ class ConspectStorage:
         with TemporaryDirectory(dir=self.base_dir) as temp:
             staged = Path(temp) / 'note'
             staged.mkdir()
+            if pending is not None:
+                atomic_write(staged / 'pending.json', pending)
             atomic_write(staged / 'full.md', full)
             if variants is None:
                 atomic_write(staged / 'original.md', full)

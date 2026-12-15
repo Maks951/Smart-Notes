@@ -30,7 +30,7 @@
       <article><span>01</span><h2>Запись без пауз</h2><p>Ответы на вопросы готовятся, пока лекция продолжается.</p></article>
       <article><span>02</span><h2>Текст сразу</h2><p>Новая речь видна сразу, оформление появляется по мере обработки.</p></article>
       <article><span>03</span><h2>Нужное окно</h2><p>Выбери окно презентации и проверь его перед началом.</p></article>
-      <article><span>04</span><h2>Три варианта</h2><p>Полный конспект доступен сразу после записи. Сжатые варианты готовятся в фоне.</p></article>
+      <article><span>04</span><h2>Три варианта</h2><p>Готовый текст доступен сразу. Распознавание остатка речи и сжатие продолжаются в фоне.</p></article>
     </div>
     <div class="home-actions"><button class="btn primary" id="start-button" disabled>Начать конспектирование →</button></div>
   </section>
@@ -71,7 +71,7 @@
 </main>
 <dialog id="consent-modal" class="modal">
   <h2>Новая лекция</h2><p class="muted">Через 2 часа запись завершится автоматически. Для одной лекции доступны 50 слайдов и ответы на 100 вопросов.</p>
-  <label class="check-row"><input id="capture-audio" type="checkbox"> Записывать системный звук</label><p class="muted small-text">До распознавания фрагменты звука временно сохраняются в локальном черновике. При отмене или успешном сохранении черновик удаляется.</p><p id="audio-hint" class="muted small-text"></p>
+  <label class="check-row"><input id="capture-audio" type="checkbox"> Записывать системный звук</label><p class="muted small-text">Нераспознанный звук временно хранится в папке конспектов без шифрования. Файлы удаляются после обработки или отмены.</p><p id="audio-hint" class="muted small-text"></p>
   <label class="check-row"><input id="capture-screen" type="checkbox"> Обрабатывать слайды из выбранного окна</label>
   <div class="source-choice"><span id="chosen-source" class="muted">Окно не выбрано</span><button class="btn small" id="choose-source">Выбрать окно</button></div>
   <p class="privacy-note">При включённом ИИ текст лекции, ваши заметки и выбранные снимки отправляются в GigaChat. Предпросмотр окна остаётся на компьютере.</p>

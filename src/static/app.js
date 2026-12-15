@@ -85,13 +85,21 @@ async function refresh(){
     $('topics').append(new Option(topic,topic));const group=document.createElement('details');group.className='topic-group';group.dataset.topic=topic;group.open=openTopics.get(topic)??true;
     const summary=document.createElement('summary');summary.textContent=topic+' · '+items.length;group.append(summary);
     items.forEach(n=>{const b=document.createElement('button');b.className='note-item'+(activeNote?.id===n.id?' selected':'');b.disabled=currentState!=='IDLE';
-      const title=document.createElement('strong');title.textContent=n.title;const meta=document.createElement('small');meta.textContent=n.date+' · '+(n.available_modes?.length||1)+'/3 вариантов';b.append(title,meta);
+      const title=document.createElement('strong');title.textContent=n.title;const meta=document.createElement('small');meta.dataset.noteId=n.id;meta.textContent=n.progress||n.date+' · '+(n.available_modes?.length||1)+'/3 вариантов';b.append(title,meta);
       b.onclick=async()=>{if(currentState!=='IDLE')return;activeNote=n;$('view-mode').value='full';try{await readNote();show('view');library.querySelectorAll('.note-item').forEach(x=>x.classList.remove('selected'));b.classList.add('selected');}catch(e){toast(e.message);}};group.append(b);});library.append(group);
   }
 }
 function variantStatus(meta){
   const available=meta.available_modes||['full'];
   [...$('view-mode').options].forEach(o=>{o.disabled=!available.includes(o.value);});
+  if(meta.audio_pending){
+    $('variant-status').hidden=false;
+    $('variant-status').textContent=meta.busy?(meta.progress||'Звук сохранён. Ожидается распознавание…'):'Распознавание прервалось. Оставшийся звук сохранён.';
+    $('build-variants').hidden=meta.busy;
+    $('build-variants').textContent='Продолжить распознавание';
+    return;
+  }
+  $('build-variants').textContent='Подготовить недостающие варианты';
   if(meta.busy){
     $('build-variants').hidden=true;
     $('variant-status').hidden=false;
@@ -114,7 +122,7 @@ $('back-button').onclick=()=>show('home');
 $('build-variants').onclick=async()=>{
   if(!activeNote||localBusy)return;localBusy=true;$('build-variants').disabled=true;$('build-variants').textContent='Готовим варианты…';
   try{activeNote={...activeNote,...await api('/api/conspects/'+activeNote.id+'/variants',{})};await readNote();await refresh();}
-  catch(e){toast(e.message);}finally{localBusy=false;$('build-variants').disabled=false;$('build-variants').textContent='Подготовить недостающие варианты';}
+  catch(e){toast(e.message);}finally{localBusy=false;$('build-variants').disabled=false;$('build-variants').textContent=activeNote?.audio_pending?'Продолжить распознавание':'Подготовить недостающие варианты';}
 };
 $('delete-note').onclick=async()=>{
   if(!activeNote||localBusy)return;
@@ -179,6 +187,20 @@ function connect(){
         captureEnabled=m.screen;captureEpoch++;$('record-subtitle').textContent=(health.provider==='mock'?'OFFLINE MOCK · ':'')+(m.audio?'Записываем системный звук':'Аудио выключено · можно добавлять заметки');
         $('manual-panel').open=!m.audio;if(captureEnabled)scheduleFrame(captureEpoch);
       }
+      if(m.type==='audio_lag' && currentState==='CONSPECTING'){
+        const delay=m.seconds;
+        const label=delay<6?'Распознавание в реальном времени':'В очереди '+delay+' с аудио';
+        $('record-subtitle').textContent='Системный звук · '+label;
+      }
+      if(m.type==='audio_progress'){
+        document.querySelectorAll('.note-item small').forEach(el=>{
+          if(el.dataset.noteId===m.id)el.textContent=m.message;
+        });
+      }
+      if(m.type==='audio_progress' && activeNote?.id===m.id){
+        $('variant-status').hidden=false;
+        $('variant-status').textContent=m.message;
+      }
       if(m.type==='note_update')renderLive(m);
       if(m.type==='slide'){
         const i=slides.findIndex(s=>s.id===m.slide.id);if(i<0)slides.push(m.slide);else slides[i]=m.slide;
@@ -203,7 +225,7 @@ function connect(){
       }
       if(m.type==='saved'){
         $('save-modal').close();$('save-confirm').disabled=false;captureEnabled=false;captureEpoch++;
-        toast('Полный конспект «'+m.title+'» сохранён. Обработка продолжается в фоне.');await refresh();
+        toast(m.meta?.audio_pending?'Конспект и звук сохранены. Распознавание продолжается в фоне.':'Полный конспект «'+m.title+'» сохранён. Обработка продолжается в фоне.');await refresh();
       }
     }catch(e){toast(e.message);}
   };

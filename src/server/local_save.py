@@ -37,7 +37,9 @@ def local_note(snap):
     if not (body.strip() or pairs or snap.slides):
         body = '\n\n'.join(q for q, _ in snap.unanswered + snap.candidates)
     if not (body.strip() or pairs or snap.slides):
-        raise ValueError('Нет текста или слайдов для сохранения')
+        if not (snap.audio_files or snap.audio_chunks):
+            raise ValueError('Нет текста или слайдов для сохранения')
+        body = 'Речь не обнаружена.' if snap.audio_done else 'Аудио сохранено. Идёт распознавание…'
     return NoteBuilder.render(body, snap.slides, pairs, clean_label(snap.title, 'Лекция'),
                               clean_label(snap.topic, 'Без темы'),
                               'legacy' if snap.version == 1 else 'not_applicable')

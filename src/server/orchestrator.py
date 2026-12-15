@@ -104,8 +104,8 @@ class Orchestrator:
         self._accepting_input = False
         self.started_at = 0.0
         self._block_id = 0
-        self.normalise_interval = max(1.0, float(os.getenv('NORMALISE_INTERVAL', '12')))
-        self.format_interval = max(1.0, float(os.getenv('FORMAT_INTERVAL', '45')))
+        self.normalise_interval = max(1.0, float(os.getenv('NORMALISE_INTERVAL', '8')))
+        self.format_interval = max(1.0, float(os.getenv('FORMAT_INTERVAL', '25')))
 
     def on_state_change(self, callback): self._callbacks['state'].append(callback)
     def on_note_update(self, callback): self._callbacks['note'].append(callback)

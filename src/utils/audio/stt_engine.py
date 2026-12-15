@@ -167,6 +167,11 @@ class STTEngine:
                 self.last_error = exc
                 log.exception("Transcription failed; audio retained for save")
 
+    @property
+    def pending_seconds(self):
+        with self._handoff:
+            return round(self._pending_samples / self.sample_rate)
+
     def checkpoint(self, drain):
         # A chunk belongs either to the inbox or to this snapshot, never both.
         with self._handoff:
@@ -183,11 +188,15 @@ class STTEngine:
             return None
         return self, pending
 
+    # Saving no longer waits for the live decoder. Give it time to finish a
+    # slow CPU segment instead of competing with a second instance of Whisper.
+    HANDOFF_TIMEOUT = 15.
+
     def save_decoder(self):
         """Transfer model ownership only after the live worker has exited."""
         thread = self._thread
         if thread:
-            thread.join(timeout=1.0)
+            thread.join(timeout=self.HANDOFF_TIMEOUT)
         decoder = STTEngine(model_size=self.model_size, language=self.language,
                             device=self.device, compute_type=self.compute_type,
                             sample_rate=self.sample_rate, min_buffer_seconds=self.min_buffer_seconds,

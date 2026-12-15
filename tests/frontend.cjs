@@ -39,6 +39,8 @@ for(const file of ['vendor/marked.umd.js','vendor/purify.min.js','vendor/katex.m
  assert.equal($('document-content').querySelectorAll('script,img').length,0);
  assert.equal(w.pwned,undefined);
  await ws.emit({type:'snapshot',state:'CONSPECTING',blocks:[],draft:[],slides:[],pairs:[]});
+ await ws.emit({type:'audio_lag',seconds:42});
+ assert($('record-subtitle').textContent.includes('42 с'));
  await ws.emit({type:'note_update',blocks:[],draft:[{text:'Сразу видим новую речь.',source:'audio',at:3}]});
  assert($('live-note').textContent.includes('Сразу видим новую речь.'));
  $('transcript').value='Моя важная заметка';await $('send-text').onclick();
@@ -68,7 +70,15 @@ for(const file of ['vendor/marked.umd.js','vendor/purify.min.js','vendor/katex.m
  await w.document.querySelector('.note-item').onclick();assert($('view-screen').classList.contains('active'));
  assert($('variant-status').textContent.includes('1/3'));
  assert($('build-variants').hidden);
- stored[0].busy=false;stored[0].available_modes=['full','short','super'];
+ stored[0].audio_pending=true;
+ await ws.emit({type:'audio_progress',id:stored[0].id,message:'Осталось 15 с аудио'});
+ assert($('variant-status').textContent.includes('15 с'));
+ assert(w.document.querySelector('.note-item small').textContent.includes('15 с'));
+ stored[0].busy=false;
+ await ws.emit({type:'note_changed',id:stored[0].id});
+ assert(!$('build-variants').hidden);
+ assert($('build-variants').textContent.includes('распознавание'));
+ stored[0].audio_pending=false;stored[0].available_modes=['full','short','super'];
  await ws.emit({type:'note_changed',id:stored[0].id});
  assert($('variant-status').hidden);
  $('view-mode').value='short';await $('view-mode').onchange();

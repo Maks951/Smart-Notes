@@ -23,7 +23,7 @@ from src.server.lecture_snapshot import LectureSnapshot, PendingFrame
 from src.server.local_save import local_note, enrich
 from src.server.conspect_storage import ConspectStorage, atomic_write
 from src.server.note_builder import NoteBuilder
-from src.server import user_profile
+from src.server import user_profile, audio_store
 from src.utils.screens.vision_processor import VisionProcessor
 
 log = logging.getLogger(__name__)
@@ -49,6 +49,9 @@ class Session:
         self.stt_inbox = None
         self.cleanup_tasks = set()
         self.jobs = {}
+        self.progress = {}
+        self.decoder_lock = asyncio.Lock()
+        self.lag_task = None
         self.autosaver = None
         self.accepting = False
         self.saving = False
@@ -76,7 +79,7 @@ class Session:
                 'slides':self.orch.slides, 'pairs':[vars(p) for p in self.orch.qa_pairs],
                 'audio':self.capture_audio, 'screen':self.screen_enabled, 'source_name':self.source_name,
                 'save_title':self.save_title, 'save_topic':self.save_topic,
-                'lost_media': bool(self.frozen and self.frozen.media_pending and not self.frozen.audio_chunks
+                'lost_media': bool(self.frozen and self.frozen.media_pending and not self.frozen.audio_chunks and not self.frozen.audio_files
                                    and not (self.saved_audio or self.saved_frame))}
 
     def restore_draft(self):
@@ -117,7 +120,7 @@ class Session:
         except (OSError, ValueError):
             return False
 
-    def write_draft(self, snapshot=None):
+    def write_draft(self, snapshot=None, audio=None):
         snapshot = snapshot or self.frozen
         path = self.storage.draft_path
         if path.is_symlink():
@@ -126,8 +129,15 @@ class Session:
             previous = LectureSnapshot.model_validate_json(path.read_bytes())
             if not self.published(previous.id):
                 raise OSError('Обнаружен другой несохранённый черновик')
+        if snapshot.audio_chunks and not snapshot.audio_files:
+            # Convert pre-upgrade drafts once, before publishing a resumable job.
+            audio_store.persist(self.storage, snapshot, audio_store.load(self.storage, snapshot), 0.)
+            snapshot.audio_chunks.clear()
+        elif audio:
+            audio_store.persist(self.storage, snapshot, audio, self.orch.started_at)
         atomic_write(path, snapshot.model_dump_json())
         self.draft_id = snapshot.id
+        audio_store.discard_unused(self.storage, snapshot.id, snapshot.audio_files)
 
     def remove_saved_draft(self):
         if self.draft_id is None:
@@ -190,8 +200,6 @@ class Session:
         if self.draft_id:
             snap.id = self.draft_id
         snap.audio_rate = rate
-        snap.audio_chunks = [(max(0., t - self.orch.started_at), base64.b64encode(chunk).decode('ascii'))
-                             for t, chunk in audio]
         return snap
 
     async def checkpoint(self):
@@ -202,7 +210,12 @@ class Session:
             audio = []
         snap = self._snapshot(audio, self.stt.sample_rate if self.stt else 16000, self.pending_frame)
         if snap.has_material():
-            await asyncio.to_thread(self.write_draft, snap)
+            await asyncio.to_thread(self.write_draft, snap, audio)
+
+    async def _lag(self, engine):
+        while self.accepting:
+            await self.broadcast({'type': 'audio_lag', 'seconds': engine.pending_seconds})
+            await asyncio.sleep(2)
 
     async def _autosave(self):
         while self.accepting:
@@ -262,6 +275,7 @@ class Session:
                 await self.notice('Подготовка распознавания звука… При первом запуске загружается модель.')
                 await asyncio.to_thread(self.stt.start)
                 await asyncio.to_thread(self.audio.start)
+                self.lag_task = asyncio.create_task(self._lag(stt))
             self.autosaver = asyncio.create_task(self._autosave())
             await self.broadcast({'type':'started', 'audio':audio, 'screen':screen})
             await self.notice('Сессия началась. Свои заметки можно добавлять во время записи.')
@@ -283,6 +297,9 @@ class Session:
 
     async def stop_capture(self, *, keep_text=False):
         self.accepting = False
+        if self.lag_task:
+            self.lag_task.cancel()
+            self.lag_task = None
         if self.autosaver:
             self.autosaver.cancel()
             self.autosaver = None
@@ -325,6 +342,7 @@ class Session:
         await self.orch.cancel()
         if self.draft_id is not None:
             self.storage.draft_path.unlink(missing_ok=True)
+            audio_store.discard_unused(self.storage, self.draft_id)
             self.draft_id = None
         self.frozen = self.saved_frame = self.saved_audio = self.pending_frame = None
         if not self.saving:
@@ -411,60 +429,92 @@ class Session:
         await self.broadcast({'type': 'slide', 'slide': dict(slide)})
         return {'status': slide['status'], 'slide_id': slide_id}
 
-    async def _finish_media(self):
-        snap = self.frozen
-        if snap.audio_chunks and not self.saved_audio:
-            import numpy as np
-            from src.utils.audio.stt_engine import STTEngine
-            decoder = STTEngine(model_size=os.getenv('WHISPER_MODEL', 'small'), sample_rate=snap.audio_rate)
-            pending = {i: np.frombuffer(base64.b64decode(raw, validate=True), dtype=np.float32)
-                       for i, (_, raw) in enumerate(snap.audio_chunks)}
-            self.saved_audio = decoder, pending
-        if snap.media_pending and not (self.saved_audio or self.saved_frame):
-            await self.notice('Восстановлен текст. В черновике не осталось данных для обработки звука или кадра.')
-            snap.media_pending = False
-        if self.saved_audio:
-            engine, pending = self.saved_audio
-            total = remaining = sum(chunk.size for chunk in pending.values())
+    def resume_audio(self, name=None):
+        storage = self.storage
+        for note in storage.list_all():
+            key = note['id']
+            if (name and key != name) or key in self.jobs:
+                continue
+            try:
+                path = storage._file(key, 'pending.json')
+                if not path.is_file():
+                    continue
+                snap = LectureSnapshot.model_validate_json(path.read_bytes())
+                if snap.id != key:
+                    raise ValueError('Несовпадение идентификатора записи')
+                self.jobs[key] = asyncio.create_task(self._background(storage, snap, None, None))
+            except (OSError, ValueError):
+                log.warning('Could not restore pending audio for %s', key)
 
-            async def progress():
-                percent = 100 if not remaining else (total - remaining) * 100 // total
-                seconds = (remaining + engine.sample_rate - 1) // engine.sample_rate
-                await self.notice(f'Распознаём оставшийся звук · {percent}% · осталось {seconds} с аудио')
+    async def _finish_audio(self, storage, snap, saved):
+        import math
+        from src.utils.audio.stt_engine import STTEngine
+        path = storage._file(snap.id, 'pending.json')
+        items = await asyncio.to_thread(audio_store.load, storage, snap)
+        if saved:
+            live, pending = saved
+            keys = list(pending)
+        else:
+            live = STTEngine(model_size=os.getenv('WHISPER_MODEL', 'small'), sample_rate=snap.audio_rate)
+            keys = list(range(len(items)))
+        total = sum(v.size for _, v in items)
+        remaining = sum(v.size for _, v in items[snap.audio_done:])
 
+        async def progress():
+            percent = (total - remaining) * 100 // total
+            seconds = math.ceil(remaining / snap.audio_rate)
+            message = f'Распознаём оставшийся звук · {percent}% · осталось {seconds} с аудио'
+            self.progress[snap.id] = message
+            await self.broadcast({'type': 'audio_progress', 'id': snap.id, 'message': message})
+
+        await progress()
+        engine = await asyncio.to_thread(live.save_decoder)
+        queue = ((keys[i], items[i][1]) for i in range(snap.audio_done, len(items)))
+        for ids, buffer in engine._buffers(queue):
+            text = await asyncio.to_thread(engine.decode_pending, ids, buffer)
+            if text.strip():
+                snap.pending.append(dict(text=text.strip(), source='audio', at=items[snap.audio_done][0]))
+            # Commit the cursor and the corresponding words in the same atomic replacement.
+            snap.audio_done += len(ids)
+            await asyncio.to_thread(atomic_write, path, snap.model_dump_json())
+            remaining -= buffer.size
             await progress()
-            engine = await asyncio.to_thread(engine.save_decoder)
-            self.saved_audio = engine, pending
-            last_write = time.monotonic()
-            for ids, buffer in engine._buffers(list(pending.items())):
-                text = await asyncio.to_thread(engine.decode_pending, ids, buffer)
-                if text.strip():
-                    snap.pending.append(dict(text=text.strip(), source='audio',
-                                             at=snap.audio_chunks[0][0]))
-                del snap.audio_chunks[:len(ids)]
-                for key in ids:
-                    remaining -= pending.pop(key).size
-                if time.monotonic() - last_write >= 15:
-                    self.write_draft()
-                    last_write = time.monotonic()
-                await progress()
-            self.saved_audio = None
-            snap.media_pending = bool(self.saved_frame)
-            self.write_draft()
+        snap.media_pending = False
+        original = local_note(snap)
+        previous = storage.read(snap.id)
+        source = storage._file(snap.id, 'original.md')
+        if previous != source.read_text(encoding='utf-8') and previous != original['full']:
+            # Preserve changes made in an external editor during transcription.
+            atomic_write(storage._file(snap.id, 'before-transcription-' + uuid.uuid4().hex + '.md'), previous)
+        atomic_write(source, original['full'])
+        storage.write_mode(snap.id, 'full', original['full'])
+        path.unlink()
+        self.progress.pop(snap.id, None)
+        try:
+            audio_store.discard_unused(storage, snap.id)
+        except OSError:
+            log.warning('Could not remove temporary audio for %s', snap.id)
+        return original
 
-    async def _background(self, storage, snap, frame, original):
+    async def _background(self, storage, snap, frame, original, saved=None):
         async def changed(*_):
             await self.broadcast({'type': 'note_changed', 'id': snap.id})
 
         builder = NoteBuilder(self.ai, storage, changed)
         try:
+            if snap.audio_files or snap.audio_chunks:
+                async with self.decoder_lock:
+                    original = await self._finish_audio(storage, snap, saved)
+                saved = None
+                await changed()
             try:
                 await enrich(snap, frame, builder, original)
             except Exception:
                 log.exception('Original note retained after enrichment failure')
             await builder.variants(snap.id)
         except Exception:
-            log.exception('Background variants incomplete')
+            log.exception('Background processing incomplete')
+            self.progress.pop(snap.id, None)
         finally:
             self.jobs.pop(snap.id, None)
             await changed()
@@ -488,12 +538,8 @@ class Session:
                 # generation change and the deep copy share one event-loop turn.
                 await self.stop_capture(keep_text=True)
                 self.orch._interrupt()
-                audio, rate = [], 16000
-                if self.saved_audio:
-                    engine, pending = self.saved_audio
-                    rate = engine.sample_rate
-                    audio = [(engine.capture_times[k], v) for k, v in pending.items()]
-                self.frozen = self._snapshot(audio, rate, self.saved_frame)
+                rate = self.saved_audio[0].sample_rate if self.saved_audio else 16000
+                self.frozen = self._snapshot(bool(self.saved_audio), rate, self.saved_frame)
             snap = self.frozen
             if (snap.title, snap.topic) != (self.save_title, self.save_topic):
                 snap.labels = None
@@ -504,10 +550,14 @@ class Session:
                 await self.cancel()
                 raise ValueError('Нет текста или слайдов для сохранения. Можно начать новую запись.')
             stage = 'Запись черновика'
-            self.write_draft()
-            stage = 'Завершение обработки звука и слайдов'
-            await self._finish_media()
-            if (self.saved_frame and not (snap.parts or snap.inputs() or snap.slides or snap.pairs
+            audio = []
+            if self.saved_audio:
+                engine, pending = self.saved_audio
+                audio = [(engine.capture_times[k], v) for k, v in pending.items()]
+            await asyncio.to_thread(self.write_draft, snap, audio)
+            has_audio = bool(snap.audio_files or snap.audio_chunks)
+            stage = 'Завершение обработки слайда'
+            if (self.saved_frame and not has_audio and not (snap.parts or snap.inputs() or snap.slides or snap.pairs
                                           or snap.unanswered or snap.candidates)):
                 # The frame is the only material. Keep it retryable if vision fails.
                 slide = await self.saved_frame.complete(self.ai)
@@ -522,18 +572,19 @@ class Session:
             stage = 'Запись полного конспекта'
             original = local_note(snap)
             if not self.published(snap.id):
-                self.storage.create(**original, name=snap.id)
+                self.storage.create(**original, name=snap.id, pending=snap.model_dump_json() if has_audio else None)
             content = self.storage.read(snap.id)
             if content != original['full']:
                 raise OSError('Содержимое конспекта не совпало с записанным текстом')
             result = dict(id=snap.id, content=content, title=original['title'],
-                          meta=self.storage.metadata(snap.id))
+                          meta=dict(self.storage.metadata(snap.id), audio_pending=has_audio))
             self.remove_saved_draft()
             frame, self.saved_frame = self.saved_frame, None
+            saved, self.saved_audio = self.saved_audio, None
             self.frozen = None
             await self.orch.reset()
             await self.broadcast({'type': 'saved', **result})
-            self.jobs[snap.id] = asyncio.create_task(self._background(self.storage, snap, frame, original))
+            self.jobs[snap.id] = asyncio.create_task(self._background(self.storage, snap, frame, original, saved))
             return result
         except Exception as error:
             if self.orch.state == AppState.IDLE:
@@ -557,6 +608,7 @@ class Session:
 async def lifespan(app):
     user_profile.load()
     app.state.session = Session()
+    app.state.session.resume_audio()
     try: yield
     finally:
         s = app.state.session
@@ -660,6 +712,7 @@ async def folder(req:FolderRequest):
         if not path.is_absolute() or not path.is_dir(): raise HTTPException(400,'Нужен абсолютный путь к существующей папке')
         s.storage = ConspectStorage(path)
         s.restore_draft()
+        s.resume_audio()
         if s.orch.state == AppState.STOPPED:
             await s.broadcast(s.snapshot())
         return {'path':str(s.storage.base_dir)}
@@ -683,20 +736,28 @@ async def delete_note(name: str):
     async with s.lock:
         if s.orch.state != AppState.IDLE: raise HTTPException(409, 'Сначала завершите запись')
         s.check_idle_note(name)
-        try: s.storage.delete(name)
+        try:
+            s.storage.delete(name)
+            audio_store.discard_unused(s.storage, name)
         except (FileNotFoundError, ValueError): raise HTTPException(404, 'Конспект не найден')
         except OSError: raise HTTPException(409, 'Не удалось удалить папку конспекта')
         return {'ok': True}
 
 @app.get('/api/conspects')
-async def notes(): return app.state.session.storage.list_all()
+async def notes():
+    session = app.state.session
+    entries = session.storage.list_all()
+    for entry in entries:
+        entry['progress'] = session.progress.get(entry['id'])
+    return entries
 
 @app.get('/api/conspects/{name}')
 async def read_note(name:str, mode:str='full'):
     if mode not in ('full','short','super'): raise HTTPException(400,'Неизвестный режим')
     try:
         s=app.state.session.storage
-        return {'content':s.read(name,mode),'meta':dict(s.metadata(name), busy=name in app.state.session.jobs)}
+        return {'content':s.read(name,mode),'meta':dict(s.metadata(name), busy=name in app.state.session.jobs,
+            audio_pending=s._file(name, 'pending.json').is_file(), progress=app.state.session.progress.get(name))}
     except FileNotFoundError: raise HTTPException(404,'Этот конспект или вариант ещё не подготовлен')
     except (ValueError,OSError): raise HTTPException(404,'Конспект не найден')
 
@@ -706,7 +767,10 @@ async def labels(name:str,req:LabelsRequest):
     async with s.lock:
         if s.orch.state!=AppState.IDLE: raise HTTPException(409,'Сначала завершите запись')
         s.check_idle_note(name)
-        try: return s.storage.update_labels(name,req.title,req.topic)
+        try:
+            if s.storage._file(name, 'pending.json').is_file():
+                raise HTTPException(409, 'Сначала завершите распознавание звука')
+            return s.storage.update_labels(name,req.title,req.topic)
         except (ValueError,OSError): raise HTTPException(404,'Конспект не найден')
 
 @app.post('/api/conspects/{name}/variants')
@@ -717,6 +781,11 @@ async def variants(name:str):
         s.check_idle_note(name)
         try: s.storage.metadata(name)
         except (ValueError,OSError): raise HTTPException(404,'Конспект не найден')
+        if s.storage._file(name, 'pending.json').is_file():
+            s.resume_audio(name)
+            if name not in s.jobs:
+                raise HTTPException(409, 'Проверьте файлы очереди звука')
+            return s.storage.metadata(name)
         await NoteBuilder(s.ai,s.storage,s.notice).variants(name)
         return s.storage.metadata(name)
 

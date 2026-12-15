@@ -40,8 +40,10 @@ class LectureSnapshot(BaseModel):
     labels: tuple[str, str] | None = None
     cutoff: float = 0
     media_pending: bool = False
-    # Unacknowledged mono float32 chunks, with capture time in lecture seconds.
+    # Legacy inline audio. New snapshots reference immutable PCM blocks by SHA-256.
     audio_chunks: list[tuple[float, str]] = Field(default_factory=list)
+    audio_files: list[str] = Field(default_factory=list)
+    audio_done: int = Field(default=0, ge=0)
     audio_rate: int = Field(default=16000, gt=0)
     id: str = Field(pattern=r'^[0-9a-f]{32}$')
     title: str
@@ -76,7 +78,7 @@ class LectureSnapshot(BaseModel):
 
     def has_material(self):
         return bool(self.parts or self.inputs() or self.slides or self.pairs or
-                    self.unanswered or self.candidates or self.media_pending)
+                    self.unanswered or self.candidates or self.media_pending or self.audio_files or self.audio_chunks)
 
     async def assemble(self, runner):
         inputs = self.inputs()
