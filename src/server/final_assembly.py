@@ -157,12 +157,20 @@ def _numbers(text):
     return set(re.findall(r'(?<!\w)\d+(?:[.,]\d+)?', text))
 
 
+class AudioStructureError(ValueError):
+    """The model did not map its output to the requested IDs."""
+
+
 def _validate_audio(raw, group):
     reply = parse_json(raw)
     expected = {str(i) for i in range(len(group))}
+    if isinstance(reply, dict) and isinstance(reply.get('audio'), dict):
+        for value in reply['audio'].values():
+            if isinstance(value, str) and not value.strip():
+                raise ValueError('Пустой фрагмент итогового JSON')
     if (not isinstance(reply, dict) or set(reply) != {'audio'} or
             not isinstance(reply['audio'], dict) or set(reply['audio']) != expected):
-        raise ValueError('Некорректная структура итогового JSON или пропущены id')
+        raise AudioStructureError('Некорректная структура итогового JSON или пропущены id')
     values = reply['audio']
     outputs, sources = {}, {}
     for i, item in enumerate(group):
@@ -211,7 +219,13 @@ async def assemble_unfinished(ai, formatted, unfinished, runner=None):
         try:
             # An entirely skipped packet must be eligible for a manual retry.
             return await runner.request(prompt, lambda raw: _validate_audio(raw, group), keep_empty=False)
-        except OutputLimit:
+        except (OutputLimit, InvalidReply) as error:
+            if isinstance(error, InvalidReply):
+                if not isinstance(error.__cause__, AudioStructureError):
+                    raise
+                if len(group) == 1 or depth >= 3:
+                    log.warning('Keeping original audio after ID mismatch (%d entries)', len(group))
+                    return group
             if depth >= 8:
                 raise
             if len(group) == 1:
@@ -226,13 +240,16 @@ async def assemble_unfinished(ai, formatted, unfinished, runner=None):
             return await generate(left, depth+1) + await generate(right, depth+1)
 
     index = 0
-    async for batch in runner.batches(audio, 1.18, 12):
-        index += 1
-        log.info('Final batch=%d entries=%d', index, len(batch))
-        try:
-            additions.extend(await generate(batch))
-        except (LLMError, ValueError) as exc:
-            raise LLMError(f'Сборка, часть {index}: {exc}') from exc
+    async for planned in runner.batches(audio, 1.18, 12):
+        # Short utterances can fit the token budget but overwhelm ID matching.
+        for start in range(0, len(planned), 12):
+            batch = planned[start:start+12]
+            index += 1
+            log.info('Final batch=%d entries=%d', index, len(batch))
+            try:
+                additions.extend(await generate(batch))
+            except (LLMError, ValueError) as exc:
+                raise LLMError(f'Сборка, часть {index}: {exc}') from exc
     return sorted(additions, key=lambda e: e['at'])
 
 
