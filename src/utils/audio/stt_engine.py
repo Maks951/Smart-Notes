@@ -54,6 +54,10 @@ class STTEngine:
         # Keep the same array by reference until its text is handed off.
         self._handoff = threading.Lock()
         self._unconfirmed = {}
+        self._pending_samples = 0
+        self._backlogged = False
+        self._frozen = False
+        self._finished_buffer = None
         self._sequence = 0
         self._model: Optional[WhisperModel] = None
         self._thread: Optional[threading.Thread] = None
@@ -88,6 +92,10 @@ class STTEngine:
                     return
                 self._sequence += 1
                 self._unconfirmed[self._sequence] = np.array(chunk, copy=True, order="C")
+                self._pending_samples += chunk.size
+                if not self._backlogged and self._pending_samples >= 30 * self.sample_rate:
+                    self._backlogged = True
+                    log.warning("Speech recognition backlog reached 30 seconds")
                 self.audio_queue.put((self._sequence, self._unconfirmed[self._sequence]))
 
     def transcribe_buffer(self, audio_buffer: np.ndarray) -> str:
@@ -140,11 +148,15 @@ class STTEngine:
                 text = self.transcribe_buffer(buffer)
                 with self._handoff:
                     if self._abort.is_set():
+                        if self._frozen:
+                            self._finished_buffer = (ids, text)
                         return
                     if text:
                         self.on_text(text)
                     for key in ids:
-                        self._unconfirmed.pop(key, None)
+                        self._pending_samples -= self._unconfirmed.pop(key).size
+                    if self._pending_samples < 10 * self.sample_rate:
+                        self._backlogged = False
             except Exception as exc:
                 self.last_error = exc
                 log.exception("Transcription failed; audio retained for save")
@@ -152,18 +164,34 @@ class STTEngine:
     def freeze_audio(self):
         """Close the text handoff and atomically detach all unacknowledged chunks."""
         with self._handoff:
+            self._frozen = True
             self.request_abort()
             pending, self._unconfirmed = self._unconfirmed, {}
         if not pending:
             return None
-        # A native decode can still be running. Never read its result or use
-        # that worker's mutable model state in the independent save operation.
+        return self, pending
+
+    def save_decoder(self):
+        """Transfer model ownership only after the live worker has exited."""
+        thread = self._thread
+        if thread:
+            thread.join(timeout=1.0)
         decoder = STTEngine(model_size=self.model_size, language=self.language,
                             device=self.device, compute_type=self.compute_type,
                             sample_rate=self.sample_rate, min_buffer_seconds=self.min_buffer_seconds,
                             max_buffer_seconds=self.max_buffer_seconds, silence_seconds=self.silence_seconds,
                             silence_rms_threshold=self.silence_rms_threshold, beam_size=self.beam_size)
-        return decoder, pending
+        if not thread or not thread.is_alive():
+            decoder._model = self._model
+            decoder._finished_buffer = self._finished_buffer
+        else:
+            log.warning("Live decode still busy; using independent save decoder")
+        return decoder
+
+    def decode_pending(self, ids, buffer):
+        if self._finished_buffer and self._finished_buffer[0] == ids:
+            return self._finished_buffer[1]
+        return self.transcribe_buffer(buffer)
 
     def start(self) -> None:
         """Load the model and start the worker thread."""

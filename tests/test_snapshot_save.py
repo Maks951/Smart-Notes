@@ -246,6 +246,54 @@ class SnapshotSaveTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('Приватная', ''.join(s2.ai.calls))
         self.assertEqual(result['id'], snapshot.id)
 
+    async def test_retry_decodes_only_unfinished_audio(self):
+        engine = self.s.stt = STTEngine(sample_rate=10, min_buffer_seconds=1, max_buffer_seconds=1)
+        engine.feed_audio(np.ones(10))
+        engine.feed_audio(np.ones(4))
+        replies = ['Начало речи.', RuntimeError('decode failed'), 'Конец речи.']
+        with patch.object(STTEngine, 'transcribe_buffer', side_effect=replies) as decode:
+            with self.assertRaisesRegex(RuntimeError, 'decode failed'):
+                await self.s.save('Тест', 'Звук')
+            result = await self.s.save()
+        self.assertEqual([len(c.args[0]) for c in decode.call_args_list], [10, 4, 4])
+        for phrase in ('Начало речи.', 'Конец речи.'):
+            self.assertEqual(result['content'].count(phrase), 1)
+
+    async def test_save_reuses_live_model_and_reports_audio_progress(self):
+        inbox = self.s.stt_inbox = queue.SimpleQueue()
+        engine = self.s.stt = STTEngine(on_text=inbox.put, sample_rate=10,
+                                        min_buffer_seconds=1, max_buffer_seconds=1)
+        entered, release = threading.Event(), threading.Event()
+        model = engine._model = object()
+        lengths = []
+
+        def decode(worker, buffer):
+            self.assertIs(worker._model, model)
+            lengths.append(len(buffer))
+            if len(buffer) == 10:
+                entered.set()
+                release.wait(3)
+                return 'Первая фраза.'
+            return 'Последняя фраза.'
+
+        async def notice(message):
+            if '0%' in message:
+                release.set()
+
+        with patch.object(STTEngine, 'transcribe_buffer', decode), patch.object(
+                self.s, 'notice', side_effect=notice) as status:
+            engine.start()
+            engine.feed_audio(np.ones(10))
+            self.assertTrue(await asyncio.to_thread(entered.wait, 1))
+            engine.feed_audio(np.ones(5))
+            result = await self.s.save('Тест', 'Звук')
+        self.assertEqual(lengths, [10, 5])
+        self.assertTrue(inbox.empty())
+        for phrase in ('Первая фраза.', 'Последняя фраза.'):
+            self.assertEqual(result['content'].count(phrase), 1)
+        messages = [call.args[0] for call in status.await_args_list if 'с аудио' in call.args[0]]
+        self.assertEqual([m.split(' · ')[1] for m in messages], ['0%', '66%', '100%'])
+
     async def test_inflight_audio_recognized_once_and_late_result_ignored(self):
         inbox = self.s.stt_inbox = queue.SimpleQueue()
         engine = self.s.stt = STTEngine(on_text=inbox.put, sample_rate=10,
