@@ -106,6 +106,40 @@ class FeedbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, ['Первое определение.', 'Следующее утверждение.'])
         self.assertFalse(any(p.startswith('[TASK:review]') for p in s.ai.calls))
 
+    async def test_fresh_speech_precedes_isolated_retry_and_success_releases_inputs(self):
+        o, ai = self.o, self.s.ai
+        first, second = 'Первая фраза.', 'Вторая фраза.'
+        await o.ingest_text(first)
+        await o.process_now()
+        ai.replies = [LLMError('temporary')]
+        await o.format_now()
+        await o.ingest_text(second)
+        await o.process_now()
+        await o.format_now()
+        await o.format_now()
+        edits = [payload(p)['source'] for p in ai.calls if p.startswith('[TASK:edit]')]
+        self.assertEqual(edits, [first, second, first])
+        self.assertEqual(o.note_parts, [first, second])
+        self.assertFalse(o.blocks)
+        self.assertFalse(o.raw_entries)
+
+    async def test_rejected_edit_logs_reason_and_sizes_without_lecture_text(self):
+        line = 'Приватная запись содержит число 42.'
+        await self.o.ingest_text(line)
+        await self.o.process_now()
+        with self.assertLogs('src.server.orchestrator', level='WARNING') as logs:
+            self.s.ai.replies = ['Приватный ответ без числа.', LLMError('Приватная ошибка')]
+            await self.o.format_now()
+            await self.o.format_now()
+        output = '\n'.join(logs.output)
+        self.assertIn('reason=missing_numbers', output)
+        self.assertIn('reason=LLMError', output)
+        self.assertIn('attempt=2', output)
+        self.assertIn('blocks=1', output)
+        self.assertIn('prompt_chars=', output)
+        self.assertIn('reply_chars=', output)
+        self.assertNotIn('Приватн', output)
+
     async def test_invalid_output_is_deferred_once_and_following_question_survives(self):
         s, o = self.s, self.o
         invalid = ['', '{"num_normalised":1,"normalised":{"x":false,"x":true},"leftover":null}',

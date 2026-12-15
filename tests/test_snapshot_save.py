@@ -214,6 +214,81 @@ class SnapshotSaveTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(saved.index('Начало.'), saved.index('Пометка'))
         self.assertLess(saved.index('Пометка'), saved.index('Конец.'))
 
+    async def test_failed_edit_stays_visible_until_save_without_blocking_next_cycles(self):
+        o, ai = self.o, self.s.ai
+        bad = 'Дважды два равно 5.'
+        fresh = ['У треугольника три стороны.', 'Квадрат имеет четыре стороны.']
+        original = ai.chat
+
+        async def edit(prompt, image=None):
+            reply = await original(prompt, image)
+            if prompt.startswith('[TASK:edit]') and bad in payload(prompt)['source']:
+                return reply.replace('5', '4')
+            return reply
+
+        ai.chat = edit
+        for line in [bad, *fresh]:
+            await o.ingest_text(line)
+            await o.process_now()
+            await o.format_now()
+        await o.format_now()
+        edits = [payload(p)['source'] for p in ai.calls if p.startswith('[TASK:edit]')]
+        self.assertEqual(edits, [bad, fresh[0], bad, fresh[1]])
+        self.assertEqual([p.markdown() for p in o.parts], fresh)
+        self.assertEqual(o.raw_entries, [bad])
+        self.assertEqual(o.note_parts, [bad, *fresh])
+        visible = [b for b in o.snapshot()['blocks'] if b.get('deferred')]
+        self.assertEqual([b['text'] for b in visible], [bad])
+        saved = await self.s.save('Лекция', 'Тема')
+        final = [payload(p)['unformatted'] for p in ai.calls if p.startswith('[TASK:final]')]
+        self.assertEqual([[e['text'] for e in group] for group in final], [[bad]])
+        self.assertEqual(saved['content'].strip(), '# Лекция\n\n' + '\n\n'.join([bad, *fresh]))
+        self.assertEqual(o.state, AppState.IDLE)
+        await self.s.start(audio=False)
+        await o.ingest_text(fresh[0])
+        await o.process_now()
+        await o.format_now()
+        self.assertEqual(o.parts[0].markdown(), fresh[0])
+
+    async def test_save_during_retry_ignores_late_failure_in_next_session(self):
+        o, ai = self.o, self.s.ai
+        old, fresh = 'Первая запись.', 'Следующая мысль.'
+        await o.ingest_text(old)
+        await o.process_now()
+        ai.replies = [LLMError('temporary')]
+        await o.format_now()
+        await o.ingest_text(fresh)
+        await o.process_now()
+        entered, release = asyncio.Event(), asyncio.Event()
+        original = ai.chat
+
+        async def late_failure(prompt, image=None):
+            if prompt.startswith('[TASK:edit]') and payload(prompt)['source'] == old:
+                entered.set()
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    await release.wait()
+                raise LLMError('late')
+            return await original(prompt, image)
+
+        ai.chat = late_failure
+        worker = asyncio.create_task(o.format_now())
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            self.assertEqual([p.markdown() for p in o.parts], [fresh])
+            saved = await asyncio.wait_for(self.s.save('Лекция', 'Тема'), 2)
+            self.assertEqual(saved['content'].strip(), '# Лекция\n\n' + old + '\n\n' + fresh)
+            await self.s.start(audio=False)
+            await o.ingest_text('Новая лекция.')
+            await o.process_now()
+        finally:
+            release.set()
+            await asyncio.gather(worker, return_exceptions=True)
+        self.assertTrue(worker.cancelled())
+        self.assertFalse(o._edit_failures)
+        self.assertEqual(o.note_parts, ['Новая лекция.'])
+
     async def test_error_events_are_ordered_and_retry_returns_idle(self):
         states = []
         async def watch(message):

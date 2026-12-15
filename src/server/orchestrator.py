@@ -13,7 +13,7 @@ from collections import Counter
 from dataclasses import dataclass, asdict
 from enum import Enum, auto
 from src.server.final_assembly import assemble_unfinished
-from src.server.text_processing import parse_json, parse_normalised, edit_prompt, plausible_edit, chunks
+from src.server.text_processing import parse_json, parse_normalised, edit_prompt, edit_rejection_reason, chunks
 from src.utils.audio.promt import content as NORMALISE_PROMPT
 
 log = logging.getLogger(__name__)
@@ -21,6 +21,7 @@ log = logging.getLogger(__name__)
 BACKLOG_THRESHOLD = 4
 NORMALISE_CHARS = 6000
 FORMAT_CHARS = 10_000
+MAX_EDIT_ATTEMPTS = 2
 MERGE_THRESHOLD = 8
 MAX_QUESTIONS = 100
 
@@ -57,6 +58,16 @@ class AppState(Enum):
 class NormalizationError(RuntimeError):
     pass
 
+@dataclass(frozen=True)
+class EditFailure:
+    group_id: int
+    attempts: int
+
+    @property
+    def save_only(self):
+        return self.attempts >= MAX_EDIT_ATTEMPTS
+
+
 @dataclass
 class NotePart:
     sections: list[tuple[str, str]]
@@ -81,6 +92,7 @@ class Orchestrator:
         self._sequence = 0
         self._tail_ids = ()
         self._block_inputs = {}
+        self._edit_failures: dict[int, EditFailure] = {}
         self.unanswered = {}
         self.candidates = []
         self.blocks = []  # Normalised blocks awaiting formatting
@@ -165,7 +177,12 @@ class Orchestrator:
                       'formatted': True, 'markdown': p.markdown()} for p in self.parts]
         for e in draft:
             e.pop('raw_ids', None)
-        return {'blocks': formatted + [dict(b) for b in self.blocks], 'draft': draft,
+        blocks = [dict(b) for b in self.blocks]
+        for b in blocks:
+            failure = self._edit_failures.get(b['id'])
+            if failure and failure.save_only:
+                b['deferred'] = True
+        return {'blocks': formatted + blocks, 'draft': draft,
                 'text': '\n\n'.join(self.note_parts + [e['text'] for e in draft])}
 
     async def _emit_note(self): await self._emit('note', self.snapshot())
@@ -385,12 +402,14 @@ class Orchestrator:
             blocks = [b for b in self.blocks if not self.tail or b['at'] <= self.tail_at]
             if not blocks:
                 return
-            # Commit each successful group before awaiting the next request.
-            # Oversized single blocks remain one transaction until all pieces pass.
+            # Keep failed groups as boundaries, even when only save may process them.
             groups = []
             length = 0
+            previous_failure = None
             for block in blocks:
-                if (not groups or groups[-1][-1]['source'] != block['source'] or
+                failure = self._edit_failures.get(block['id'])
+                if (not groups or failure != previous_failure or
+                        groups[-1][-1]['source'] != block['source'] or
                         length + 2 + len(block['text']) > FORMAT_CHARS or
                         self._deferred_between(groups[-1][-1]['at'], block['at']) or
                         any(groups[-1][-1]['at'] < p.at <= block['at'] for p in self.parts)):
@@ -398,35 +417,62 @@ class Orchestrator:
                     length = 0
                 length += len(block['text']) + (2 if groups[-1] else 0)
                 groups[-1].append(block)
+                previous_failure = failure
+            # Publish fresh speech before retrying a previous cycle's requests.
+            groups.sort(key=lambda group: group[0]['id'] in self._edit_failures)
             for group in groups:
                 self.check_generation(generation)
-                source, at = group[0]['source'], group[0]['at']
-                text = '\n\n'.join(b['text'] for b in group)
-                if source == 'manual':
-                    parts = [NotePart([(source, text)], at)]
-                else:
-                    parts = []
-                    try:
-                        for piece in chunks(text, FORMAT_CHARS):
-                            edit = await self.ai.chat(edit_prompt(piece))
-                            self.check_generation(generation)
-                            if not plausible_edit(piece, edit):
-                                raise ValueError('Неподходящий результат оформления')
-                            parts.append(NotePart([(source, edit.strip())], at))
-                    except Exception:
-                        self.check_generation(generation)
-                        log.warning('Edit deferred', exc_info=True)
-                        await self._emit('warning', 'Оформление отложено. Реплики сохранены для повтора.')
-                        continue
+                failure = self._edit_failures.get(group[0]['id'])
+                if failure and failure.save_only:
+                    continue
+                parts = await self._format_group(group, generation, failure)
+                if not parts:
+                    continue
                 consumed = {b['id'] for b in group}
                 self.parts.extend(parts)
                 self.parts.sort(key=lambda p: p.at)
                 self.blocks = [b for b in self.blocks if b['id'] not in consumed]
                 for key in consumed:
                     self._block_inputs.pop(key, None)
+                    self._edit_failures.pop(key, None)
                 self._release_inputs()
                 self._merge_parts()
                 await self._emit_note()
+
+    async def _format_group(self, group, generation, failure):
+        source, at = group[0]['source'], group[0]['at']
+        text = '\n\n'.join(b['text'] for b in group)
+        if source == 'manual':
+            return [NotePart([(source, text)], at)]
+
+        # Oversized blocks commit only when every piece passes.
+        parts = []
+        for piece in chunks(text, FORMAT_CHARS):
+            prompt = edit_prompt(piece)
+            edit = None
+            try:
+                edit = await self.ai.chat(prompt)
+            except Exception as error:
+                reason = type(error).__name__
+            else:
+                reason = edit_rejection_reason(piece, edit)
+            self.check_generation(generation)
+            if reason:
+                failed = EditFailure(group[0]['id'], failure.attempts + 1 if failure else 1)
+                for block in group:
+                    self._edit_failures[block['id']] = failed
+                log.warning('Edit deferred reason=%s attempt=%d blocks=%d prompt_chars=%d reply_chars=%d',
+                            reason, failed.attempts, len(group), len(prompt),
+                            len(edit) if isinstance(edit, str) else 0)
+                if failed.save_only:
+                    await self._emit('warning', 'Фрагмент будет обработан при сохранении конспекта.')
+                    self.check_generation(generation)
+                    await self._emit_note()
+                else:
+                    await self._emit('warning', 'Оформление отложено. Повторим отдельно в следующем цикле.')
+                return []
+            parts.append(NotePart([(source, edit.strip())], at))
+        return parts
 
     def _deferred_between(self, left_at, right_at):
         # Keep a gap so final assembly can reinsert the recovered speech in order.
@@ -499,6 +545,7 @@ class Orchestrator:
             self.tail = ''
         self._raw.clear()
         self._block_inputs.clear()
+        self._edit_failures.clear()
         self._tail_ids = ()
         self._set_state(AppState.DONE)
         return '\n\n'.join(self.note_parts)
@@ -514,6 +561,7 @@ class Orchestrator:
         self._sequence = 0
         self._tail_ids = ()
         self._block_inputs.clear()
+        self._edit_failures.clear()
         self.blocks.clear(); self.parts.clear(); self.pending.clear()
         self.qa_pairs.clear(); self.slides.clear(); self.tail = ''
         self._block_id = 0

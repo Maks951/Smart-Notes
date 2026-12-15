@@ -104,17 +104,23 @@ def edit_prompt(source):
     return '[TASK:edit]\n' + EDIT_RULES + FACT_RULES + '\nDATA_JSON:\n' + json.dumps({'source': source}, ensure_ascii=False)
 
 
-def plausible_edit(source, edited):
-    """Local sanity checks, NOT a second LLM fact checker."""
+def edit_rejection_reason(source, edited):
+    """Return a safe diagnostic code or None. Never include the lecture text."""
     try:
         model_text(edited)
     except ValueError:
-        return False
+        return 'empty_or_invalid' if not isinstance(edited, str) or not edited.strip() else 'service_output'
     # Prevent the reported one-sentence -> twelve-line expansion and loss of numbers.
     extra = 250 if '**Уточнение ИИ:**' in edited else 0
     if len(edited) > max(len(source) * 1.65, len(source) + 160) + extra:
-        return False
+        return 'too_long'
     if len(source) >= 180 and len(edited) < len(source) * 0.55:
-        return False
+        return 'too_short'
     numbers = set(re.findall(r'(?<!\w)\d+(?:[.,]\d+)?', source))
-    return numbers.issubset(set(re.findall(r'(?<!\w)\d+(?:[.,]\d+)?', edited)))
+    if not numbers.issubset(set(re.findall(r'(?<!\w)\d+(?:[.,]\d+)?', edited))):
+        return 'missing_numbers'
+    return None
+
+
+def plausible_edit(source, edited):
+    return edit_rejection_reason(source, edited) is None
