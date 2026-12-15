@@ -20,7 +20,7 @@ from src.config import DEFAULT_DIR
 from src.llm.client import LLMClient
 from src.server.orchestrator import BACKLOG_THRESHOLD, AppState, Orchestrator
 from src.server.lecture_snapshot import LectureSnapshot, PendingFrame
-from src.server.final_assembly import Generations, compress_both
+from src.server.local_save import local_note, enrich
 from src.server.conspect_storage import ConspectStorage, atomic_write
 from src.server.note_builder import NoteBuilder
 from src.server import user_profile
@@ -48,6 +48,8 @@ class Session:
         self.consumer = None
         self.stt_inbox = None
         self.cleanup_tasks = set()
+        self.jobs = {}
+        self.autosaver = None
         self.accepting = False
         self.saving = False
         self.deadline_task = None
@@ -56,7 +58,6 @@ class Session:
         self.pending_frame = None
         self.saved_frame = None
         self.saved_audio = None
-        self.prepared = None
         self.draft_id = None
         self.save_title = self.save_topic = ''
         self.capture_audio = False
@@ -75,7 +76,7 @@ class Session:
                 'slides':self.orch.slides, 'pairs':[vars(p) for p in self.orch.qa_pairs],
                 'audio':self.capture_audio, 'screen':self.screen_enabled, 'source_name':self.source_name,
                 'save_title':self.save_title, 'save_topic':self.save_topic,
-                'lost_media': bool(self.frozen and self.frozen.media_pending
+                'lost_media': bool(self.frozen and self.frozen.media_pending and not self.frozen.audio_chunks
                                    and not (self.saved_audio or self.saved_frame))}
 
     def restore_draft(self):
@@ -85,7 +86,7 @@ class Session:
                 raise OSError('Recovery draft must be a local file')
             draft = LectureSnapshot.model_validate_json(path.read_bytes())
             if self.storage.bundle(draft.id).is_dir():
-                if self.complete_bundle(draft.id):
+                if self.published(draft.id):
                     self.draft_id = draft.id
                     self.remove_saved_draft()
                     return
@@ -104,25 +105,29 @@ class Session:
         self.frozen = draft
         self.orch.restore_stopped(draft.model_copy(deep=True))
 
-    def complete_bundle(self, name):
+    def published(self, name):
         try:
+            # A legacy partial bundle may lack material still present in its draft.
             meta = self.storage.metadata(name)
-            return (meta['status'] == 'ready' and
-                    all(self.storage.read(name, mode).partition('\n')[2].strip()
-                        for mode in ('full', 'short', 'super')))
+            if not self.storage._file(name, 'original.md').is_file():
+                return meta['status'] == 'ready' and all(
+                    self.storage.read(name, mode).partition('\n')[2].strip()
+                    for mode in ('full', 'short', 'super'))
+            return bool(self.storage.read(name).partition('\n')[2].strip())
         except (OSError, ValueError):
             return False
 
-    def write_draft(self):
+    def write_draft(self, snapshot=None):
+        snapshot = snapshot or self.frozen
         path = self.storage.draft_path
         if path.is_symlink():
             raise OSError('Recovery draft must be a local file')
         if path.exists() and self.draft_id is None:
             previous = LectureSnapshot.model_validate_json(path.read_bytes())
-            if not self.complete_bundle(previous.id):
+            if not self.published(previous.id):
                 raise OSError('Обнаружен другой несохранённый черновик')
-        atomic_write(path, self.frozen.model_dump_json())
-        self.draft_id = self.frozen.id
+        atomic_write(path, snapshot.model_dump_json())
+        self.draft_id = snapshot.id
 
     def remove_saved_draft(self):
         if self.draft_id is None:
@@ -171,6 +176,46 @@ class Session:
                 for _ in entries:
                     incoming.task_done()
 
+    def _checkpoint_inputs(self):
+        if self.stt_inbox is not None:
+            self._drain_stt(self.stt_inbox)
+        while not self.incoming.empty():
+            item = self.incoming.get_nowait()
+            if item is not None:
+                self.orch.receive_text(*item)
+            self.incoming.task_done()
+
+    def _snapshot(self, audio, rate, frame):
+        snap = LectureSnapshot.capture(self.orch, self.save_title, self.save_topic, bool(frame or audio))
+        if self.draft_id:
+            snap.id = self.draft_id
+        snap.audio_rate = rate
+        snap.audio_chunks = [(max(0., t - self.orch.started_at), base64.b64encode(chunk).decode('ascii'))
+                             for t, chunk in audio]
+        return snap
+
+    async def checkpoint(self):
+        if self.stt:
+            audio = self.stt.checkpoint(self._checkpoint_inputs)
+        else:
+            self._checkpoint_inputs()
+            audio = []
+        snap = self._snapshot(audio, self.stt.sample_rate if self.stt else 16000, self.pending_frame)
+        if snap.has_material():
+            await asyncio.to_thread(self.write_draft, snap)
+
+    async def _autosave(self):
+        while self.accepting:
+            await asyncio.sleep(15)
+            async with self.lock:
+                if not self.accepting:
+                    return
+                try:
+                    await self.checkpoint()
+                except Exception:
+                    log.exception('Autosave failed')
+                    await self.notice('Не удалось записать черновик. Проверьте папку конспектов.')
+
     async def start(self, audio=None, screen=False, source_name=''):
         if self.accepting or self.orch.state != AppState.IDLE:
             raise ValueError('Сначала сохраните или отмените текущую лекцию')
@@ -180,7 +225,6 @@ class Session:
         await self.orch.reset()
         self.frozen = self.saved_frame = self.saved_audio = self.pending_frame = None
         self.save_title = self.save_topic = ''
-        self.prepared = None
         self.capture_audio = audio
         self.screen_enabled = screen
         self.source_name = source_name
@@ -204,8 +248,9 @@ class Session:
                 if self.cleanup_tasks:
                     await asyncio.gather(*tuple(self.cleanup_tasks))
                 self.stt_inbox = inbox = queue.SimpleQueue()
+                started = self.orch.started_at
                 def recognized(text):
-                    inbox.put(text)
+                    inbox.put((text, 'audio', max(0., stt.current_start - started)))
                     loop.call_soon_threadsafe(self._drain_stt, inbox)
                 self.stt = STTEngine(on_text=recognized,
                                      model_size=os.getenv('WHISPER_MODEL','small'))
@@ -217,6 +262,7 @@ class Session:
                 await self.notice('Подготовка распознавания звука… При первом запуске загружается модель.')
                 await asyncio.to_thread(self.stt.start)
                 await asyncio.to_thread(self.audio.start)
+            self.autosaver = asyncio.create_task(self._autosave())
             await self.broadcast({'type':'started', 'audio':audio, 'screen':screen})
             await self.notice('Сессия началась. Свои заметки можно добавлять во время записи.')
         except Exception:
@@ -230,12 +276,16 @@ class Session:
             return
         while True:
             try:
-                self.incoming.put_nowait((inbox.get_nowait(), 'audio'))
+                item = inbox.get_nowait()
+                self.incoming.put_nowait(item if isinstance(item, tuple) else (item, 'audio'))
             except queue.Empty:
                 return
 
     async def stop_capture(self, *, keep_text=False):
         self.accepting = False
+        if self.autosaver:
+            self.autosaver.cancel()
+            self.autosaver = None
         # freeze_audio synchronises with the callback BEFORE we drain the inbox.
         if keep_text and self.stt:
             self.saved_audio = self.stt.freeze_audio()
@@ -277,7 +327,6 @@ class Session:
             self.storage.draft_path.unlink(missing_ok=True)
             self.draft_id = None
         self.frozen = self.saved_frame = self.saved_audio = self.pending_frame = None
-        self.prepared = None
         if not self.saving:
             await self.broadcast({'type': 'state', 'state': self.ui_state()})
 
@@ -364,8 +413,15 @@ class Session:
 
     async def _finish_media(self):
         snap = self.frozen
+        if snap.audio_chunks and not self.saved_audio:
+            import numpy as np
+            from src.utils.audio.stt_engine import STTEngine
+            decoder = STTEngine(model_size=os.getenv('WHISPER_MODEL', 'small'), sample_rate=snap.audio_rate)
+            pending = {i: np.frombuffer(base64.b64decode(raw, validate=True), dtype=np.float32)
+                       for i, (_, raw) in enumerate(snap.audio_chunks)}
+            self.saved_audio = decoder, pending
         if snap.media_pending and not (self.saved_audio or self.saved_frame):
-            await self.notice('После перезапуска доступен текст. Необработанные звук и кадр хранились только в памяти.')
+            await self.notice('Восстановлен текст. В черновике не осталось данных для обработки звука или кадра.')
             snap.media_pending = False
         if self.saved_audio:
             engine, pending = self.saved_audio
@@ -379,27 +435,43 @@ class Session:
             await progress()
             engine = await asyncio.to_thread(engine.save_decoder)
             self.saved_audio = engine, pending
+            last_write = time.monotonic()
             for ids, buffer in engine._buffers(list(pending.items())):
                 text = await asyncio.to_thread(engine.decode_pending, ids, buffer)
                 if text.strip():
                     snap.pending.append(dict(text=text.strip(), source='audio',
-                                             at=snap.cutoff))
+                                             at=snap.audio_chunks[0][0]))
+                del snap.audio_chunks[:len(ids)]
                 for key in ids:
                     remaining -= pending.pop(key).size
-                self.write_draft()
+                if time.monotonic() - last_write >= 15:
+                    self.write_draft()
+                    last_write = time.monotonic()
                 await progress()
             self.saved_audio = None
             snap.media_pending = bool(self.saved_frame)
             self.write_draft()
-        if self.saved_frame:
-            await self.notice('Завершаем описание слайда…')
-            slide = await self.saved_frame.complete(self.ai)
-            if slide:
-                snap.slides.append(slide)
-                snap.slides.sort(key=lambda s: s['id'])
-            self.saved_frame = None
-            snap.media_pending = False
-            self.write_draft()
+
+    async def _background(self, storage, snap, frame, original):
+        async def changed(*_):
+            await self.broadcast({'type': 'note_changed', 'id': snap.id})
+
+        builder = NoteBuilder(self.ai, storage, changed)
+        try:
+            try:
+                await enrich(snap, frame, builder, original)
+            except Exception:
+                log.exception('Original note retained after enrichment failure')
+            await builder.variants(snap.id)
+        except Exception:
+            log.exception('Background variants incomplete')
+        finally:
+            self.jobs.pop(snap.id, None)
+            await changed()
+
+    def check_idle_note(self, name):
+        if name in self.jobs:
+            raise HTTPException(409, 'Конспект ещё обрабатывается. Его уже можно читать.')
 
     async def save(self, title=None, topic=None):
         if self.saving or self.orch.state not in (AppState.CONSPECTING, AppState.STOPPED):
@@ -416,11 +488,14 @@ class Session:
                 # generation change and the deep copy share one event-loop turn.
                 await self.stop_capture(keep_text=True)
                 self.orch._interrupt()
-                self.frozen = LectureSnapshot.capture(
-                    self.orch, self.save_title, self.save_topic, bool(self.saved_frame or self.saved_audio))
+                audio, rate = [], 16000
+                if self.saved_audio:
+                    engine, pending = self.saved_audio
+                    rate = engine.sample_rate
+                    audio = [(engine.capture_times[k], v) for k, v in pending.items()]
+                self.frozen = self._snapshot(audio, rate, self.saved_frame)
             snap = self.frozen
             if (snap.title, snap.topic) != (self.save_title, self.save_topic):
-                self.prepared = None
                 snap.labels = None
                 snap.title, snap.topic = self.save_title, self.save_topic
             self.orch._set_state(AppState.FINALIZING)
@@ -432,33 +507,33 @@ class Session:
             self.write_draft()
             stage = 'Завершение обработки звука и слайдов'
             await self._finish_media()
+            if (self.saved_frame and not (snap.parts or snap.inputs() or snap.slides or snap.pairs
+                                          or snap.unanswered or snap.candidates)):
+                # The frame is the only material. Keep it retryable if vision fails.
+                slide = await self.saved_frame.complete(self.ai)
+                if slide:
+                    snap.slides.append(slide)
+                self.saved_frame = None
+                snap.media_pending = False
+                self.write_draft()
             if not snap.has_material():
                 await self.cancel()
                 raise ValueError('Нет текста или слайдов для сохранения. Можно начать новую запись.')
-            runner = Generations(self.ai, snap.cache, self.write_draft)
-            if self.prepared is None:
-                stage = 'Итоговая сборка'
-                await self.notice('Собираем конспект и проверяем оставшуюся речь…')
-                body, pairs, review = await snap.assemble(runner)
-                builder = NoteBuilder(self.ai, self.storage, self.notice)
-                title, topic = snap.labels or (snap.title, snap.topic)
-                self.prepared = await builder.prepare(body, snap.slides, pairs, title, topic, review)
-                snap.labels = self.prepared['title'], self.prepared['topic']
-                self.write_draft()
-            stage = 'Создание сжатых вариантов'
-            await self.notice('Готовим сжатый и суперсжатый варианты…')
-            variants = await compress_both(runner, self.prepared['full'], self.prepared['title'])
-            stage = 'Запись трёх вариантов'
-            if not self.complete_bundle(snap.id):
-                self.storage.create(**self.prepared, variants=variants, name=snap.id)
-            if not self.complete_bundle(snap.id):
-                raise OSError('Не удалось проверить сохранённые файлы')
-            meta = self.storage.metadata(snap.id)
-            result = {'id': snap.id, 'content': self.storage.read(snap.id), 'title': meta['title'], 'meta': meta}
+            stage = 'Запись полного конспекта'
+            original = local_note(snap)
+            if not self.published(snap.id):
+                self.storage.create(**original, name=snap.id)
+            content = self.storage.read(snap.id)
+            if content != original['full']:
+                raise OSError('Содержимое конспекта не совпало с записанным текстом')
+            result = dict(id=snap.id, content=content, title=original['title'],
+                          meta=self.storage.metadata(snap.id))
             self.remove_saved_draft()
-            await self.broadcast({'type': 'saved', **result})
-            self.frozen = self.prepared = None
+            frame, self.saved_frame = self.saved_frame, None
+            self.frozen = None
             await self.orch.reset()
+            await self.broadcast({'type': 'saved', **result})
+            self.jobs[snap.id] = asyncio.create_task(self._background(self.storage, snap, frame, original))
             return result
         except Exception as error:
             if self.orch.state == AppState.IDLE:
@@ -468,8 +543,8 @@ class Session:
                 recovery = 'Черновик сохранён на диске.'
             else:
                 recovery = 'Черновик остался в памяти. Проверьте доступ к папке.'
-            if self.saved_audio or self.saved_frame:
-                recovery += ' Незавершённые звук или кадр доступны до закрытия приложения.'
+            if self.saved_frame:
+                recovery += ' Незавершённый кадр доступен до закрытия приложения.'
             detail = str(error) if isinstance(error, (ValueError, RuntimeError, OSError)) else type(error).__name__
             detail = detail.rstrip('.')
             raise RuntimeError(f'{stage}: {detail}. {recovery} Повторите сохранение.') from error
@@ -486,7 +561,16 @@ async def lifespan(app):
     finally:
         s = app.state.session
         async with s.lock:
+            if s.accepting:
+                try:
+                    await s.checkpoint()
+                except Exception:
+                    log.exception('Shutdown checkpoint failed')
             await s.stop_capture()
+            jobs = list(s.jobs.values())
+            for job in jobs:
+                job.cancel()
+            await asyncio.gather(*jobs, return_exceptions=True)
             await s.orch.cancel()
             await asyncio.gather(*s.cleanup_tasks, return_exceptions=True)
             await s.ai.close()
@@ -598,6 +682,7 @@ async def delete_note(name: str):
     s = app.state.session
     async with s.lock:
         if s.orch.state != AppState.IDLE: raise HTTPException(409, 'Сначала завершите запись')
+        s.check_idle_note(name)
         try: s.storage.delete(name)
         except (FileNotFoundError, ValueError): raise HTTPException(404, 'Конспект не найден')
         except OSError: raise HTTPException(409, 'Не удалось удалить папку конспекта')
@@ -611,7 +696,7 @@ async def read_note(name:str, mode:str='full'):
     if mode not in ('full','short','super'): raise HTTPException(400,'Неизвестный режим')
     try:
         s=app.state.session.storage
-        return {'content':s.read(name,mode),'meta':s.metadata(name)}
+        return {'content':s.read(name,mode),'meta':dict(s.metadata(name), busy=name in app.state.session.jobs)}
     except FileNotFoundError: raise HTTPException(404,'Этот конспект или вариант ещё не подготовлен')
     except (ValueError,OSError): raise HTTPException(404,'Конспект не найден')
 
@@ -620,6 +705,7 @@ async def labels(name:str,req:LabelsRequest):
     s=app.state.session
     async with s.lock:
         if s.orch.state!=AppState.IDLE: raise HTTPException(409,'Сначала завершите запись')
+        s.check_idle_note(name)
         try: return s.storage.update_labels(name,req.title,req.topic)
         except (ValueError,OSError): raise HTTPException(404,'Конспект не найден')
 
@@ -628,6 +714,7 @@ async def variants(name:str):
     s=app.state.session
     async with s.lock:
         if s.orch.state!=AppState.IDLE: raise HTTPException(409,'Сначала завершите запись')
+        s.check_idle_note(name)
         try: s.storage.metadata(name)
         except (ValueError,OSError): raise HTTPException(404,'Конспект не найден')
         await NoteBuilder(s.ai,s.storage,s.notice).variants(name)

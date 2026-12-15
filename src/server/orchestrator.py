@@ -203,12 +203,12 @@ class Orchestrator:
                 log.exception('Periodic operation failed')
                 await self._emit('warning', 'Обработка отложена; исходная запись сохранена в сессии')
 
-    def receive_text(self, text, source='audio'):
+    def receive_text(self, text, source='audio', at=None):
         """Commit intake before any WebSocket write can suspend the caller."""
         if not self._accepting_input: raise RuntimeError('Сессия сейчас не принимает текст')
         text = text.strip()
         if not text: return
-        entry = {'text': text, 'source': source, 'at': time.perf_counter() - self.started_at}
+        entry = {'text': text, 'source': source, 'at': time.perf_counter() - self.started_at if at is None else at}
         if source == 'audio':
             self._sequence += 1
             self._raw[self._sequence] = text
@@ -221,8 +221,8 @@ class Orchestrator:
         await self.ingest_batch([(text, source)])
 
     async def ingest_batch(self, entries):
-        for text, source in entries:
-            self.receive_text(text, source)
+        for entry in entries:
+            self.receive_text(*entry)
         await self._emit_note()
 
     def check_generation(self, generation):

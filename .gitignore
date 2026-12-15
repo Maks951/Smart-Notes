@@ -7,3 +7,5 @@ secret.json
 data/
 *.db
 .pytest_cache/
+.smart-notes-draft.json
+Recovered-*.md

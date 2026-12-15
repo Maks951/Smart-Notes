@@ -40,6 +40,9 @@ class LectureSnapshot(BaseModel):
     labels: tuple[str, str] | None = None
     cutoff: float = 0
     media_pending: bool = False
+    # Unacknowledged mono float32 chunks, with capture time in lecture seconds.
+    audio_chunks: list[tuple[float, str]] = Field(default_factory=list)
+    audio_rate: int = Field(default=16000, gt=0)
     id: str = Field(pattern=r'^[0-9a-f]{32}$')
     title: str
     topic: str

@@ -61,8 +61,9 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('Что такое вектор?', result['content'])
                 self.assertIn('Личная пометка', result['content'])
                 self.assertNotIn('Запоздалый результат', result['content'])
-                self.assertIn('Координаты вектора', result['content'])
-                self.assertIn('## Вопросы', result['content'])
+                await asyncio.gather(*s.jobs.values())
+                self.assertIn('Координаты вектора', s.storage.read(result['id']))
+                self.assertIn('## Вопросы', s.storage.read(result['id']))
                 await s.start(audio=False)
             finally:
                 release.set()
@@ -70,19 +71,15 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(s.orch.qa_pairs)
             self.assertFalse(s.orch.slides)
 
-    async def test_normalization_error_can_retry_after_stop(self):
+    async def test_offline_save_keeps_original_speech(self):
         s = self.session
         await s.start(audio=False)
         await s.incoming.put(('Новая речь.', 'audio'))
-        s.ai.replies = ['invalid json'] * 2
-        with self.assertRaisesRegex(RuntimeError, 'JSON.*Черновик сохранён на диске'):
-            await s.save()
-        self.assertEqual(s.orch.state, AppState.STOPPED)
-        self.assertTrue(s.storage.draft_path.is_file())
-        self.assertEqual(s.storage.list_all(), [])
-        with self.assertRaises(ValueError): await s.start(audio=False)
+        s.ai.replies = [LLMError('offline')] * 4
         result = await s.save()
-        self.assertIn('Новая речь.', result['content'])
+        self.assertEqual(s.orch.state, AppState.IDLE)
+        await asyncio.gather(*s.jobs.values())
+        self.assertIn('Новая речь.', s.storage.read(result['id']))
         self.assertEqual(len(s.storage.list_all()), 1)
         self.assertFalse(s.storage.draft_path.exists())
 
@@ -103,27 +100,31 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         await s.start(audio=False)
         raw, corrected = 'RAW исходная речь.', 'Уточнённое значение.'
         s.ai.replies = [
-            json.dumps({'audio': {'0': corrected}}),
+            corrected,
             json.dumps({'title':'Значение', 'category':'Тема'}),
         ]
         await s.incoming.put((raw, 'audio'))
         await s.incoming.put(('Личная запись.', 'manual'))
         result = await s.save()
+        self.assertIn(raw, result['content'])
+        await asyncio.gather(*s.jobs.values())
         for mode in ('full', 'short', 'super'):
             content = s.storage.read(result['id'], mode)
             self.assertIn(corrected, content)
             self.assertIn('Личная запись.', content)
             self.assertNotIn(raw, content)
+        backup = s.storage.bundle(result['id']) / 'original.md'
+        self.assertEqual(backup.read_text(encoding='utf-8'), result['content'])
         labels = next(p for p in s.ai.calls if p.startswith('[TASK:labels]'))
         self.assertIn(corrected, labels)
         self.assertNotIn(raw, labels)
-        final = next(p for p in s.ai.calls if p.startswith('[TASK:final]'))
+        final = next(p for p in s.ai.calls if p.startswith('[TASK:edit]'))
         self.assertIn('проверь факты', final)
         self.assertIn(raw, final)
         self.assertNotIn('Личная запись.', final)
         self.assertFalse(any('[TASK:review]' in p for p in s.ai.calls))
 
-    async def test_disk_retry_keeps_prepared_variants(self):
+    async def test_disk_retry_publishes_before_model_requests(self):
         s = self.session
         await s.start(audio=False)
         await s.incoming.put(('Текст для сверки.', 'audio'))
@@ -187,7 +188,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class LibraryTests(unittest.TestCase):
-    def test_unauthorized_save_restores_draft_over_websocket_after_restart(self):
+    def test_failed_publication_restores_draft_over_websocket_after_restart(self):
         origin = 'http://127.0.0.1:8000'
 
         def receive_until(ws, kind):
@@ -210,9 +211,10 @@ class LibraryTests(unittest.TestCase):
                     self.assertEqual(receive_until(ws, 'started')['type'], 'started')
                     client.post('/api/text', json={'text': 'Моя запись', 'source': 'manual'}).raise_for_status()
                     client.post('/api/text', json={'text': 'Черновая реплика.', 'source': 'audio'}).raise_for_status()
-                    ws.send_json({'command': 'save', 'title': 'Матрицы', 'topic': 'Математика'})
-                    error = receive_until(ws, 'error')
-                    self.assertIn('HTTP 401', error['message'])
+                    with patch.object(server.app.state.session.storage, 'create', side_effect=OSError('disk')):
+                        ws.send_json({'command': 'save', 'title': 'Матрицы', 'topic': 'Математика'})
+                        error = receive_until(ws, 'error')
+                    self.assertIn('disk', error['message'])
                     self.assertIn('Черновик сохранён на диске', error['message'])
                 self.assertEqual(client.get('/api/conspects').json(), [])
                 draft_path = server.app.state.session.storage.draft_path
@@ -232,9 +234,9 @@ class LibraryTests(unittest.TestCase):
                     saved = receive_until(ws, 'saved')
                     self.assertEqual(saved['title'], 'Матрицы')
                     self.assertEqual(saved['meta']['topic'], 'Математика')
-                    self.assertIn('Готовая реплика.', saved['content'])
+                    self.assertIn('Черновая реплика.', saved['content'])
                     self.assertIn('Моя запись', saved['content'])
-                    self.assertNotIn('Черновая реплика.', saved['content'])
+                    self.assertEqual(saved['content'].count('Черновая реплика.'), 1)
                 self.assertFalse(draft_path.exists())
                 self.assertEqual(saved['id'], json.loads(saved_draft)['id'])
 

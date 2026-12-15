@@ -34,6 +34,10 @@ class NoteBuilder:
         title, topic = clean_label(title, 'Лекция'), clean_label(topic, 'Без темы')
         # Case-insensitive reuse avoids creating a second category differing only in case.
         topic = next((t for t in existing_topics if t.casefold()==topic.casefold()), topic)
+        return self.render(body, slides, pairs, title, topic, review)
+
+    @staticmethod
+    def render(body, slides, pairs, title, topic, review):
         full = '# '+title+'\n\n'+body
         if slides:
             full += '\n\n## Слайды\n\n'+'\n\n'.join(

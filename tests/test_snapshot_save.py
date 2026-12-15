@@ -38,6 +38,45 @@ class SnapshotSaveTests(unittest.IsolatedAsyncioTestCase):
         await self.s.start(audio=False)
         self.addAsyncCleanup(self.s.cancel)
 
+    async def test_checkpoint_restores_inbox_and_pending_pcm_once(self):
+        self.s.stt_inbox = queue.SimpleQueue()
+        self.s.stt_inbox.put(('Получено.', 'audio', 0.0))
+        self.s.stt = STTEngine()
+        self.s.stt.feed_audio(np.ones(400, dtype=np.float32))
+        await self.s.checkpoint()
+        await self.s.checkpoint()
+        recovered = server.Session()
+        self.assertEqual(recovered.orch.state, AppState.STOPPED)
+        with patch.object(STTEngine, 'transcribe_buffer', return_value='Остаток.') as decode:
+            result = await recovered.save('Тест', 'Тема')
+        self.assertEqual(len(decode.call_args.args[0]), 400)
+        self.assertEqual(result['content'].count('Получено.'), 1)
+        self.assertEqual(result['content'].count('Остаток.'), 1)
+        self.assertFalse(recovered.storage.draft_path.exists())
+        await asyncio.gather(*recovered.jobs.values())
+
+    async def test_blocked_edit_does_not_block_local_save_or_lose_numbers(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        previous = self.s.ai.chat
+
+        async def edit(prompt):
+            if prompt.startswith('[TASK:edit]'):
+                entered.set()
+                await release.wait()
+                return 'Скорость без чисел.'
+            return await previous(prompt)
+
+        self.s.ai.chat = edit
+        await self.o.ingest_text('Скорость 120 км/ч.')
+        result = await asyncio.wait_for(self.s.save('Курс', 'Тема'), 2)
+        await asyncio.wait_for(entered.wait(), 2)
+        self.assertEqual(self.s.storage.read(result['id']), result['content'])
+        self.assertEqual(self.s.storage.metadata(result['id'])['available_modes'], ['full'])
+        release.set()
+        await asyncio.gather(*self.s.jobs.values())
+        self.assertIn('120 км/ч.', self.s.storage.read(result['id']))
+        self.assertEqual(self.s.storage.metadata(result['id'])['status'], 'ready')
+
     async def test_same_text_arrives_during_edit_only_old_id_released(self):
         o = self.o
         await o.ingest_text('Одинаковые слова.')
@@ -107,14 +146,10 @@ class SnapshotSaveTests(unittest.IsolatedAsyncioTestCase):
         await self.o.format_now()
         await self.o.ingest_text('Важное окончание.')
         self.s.ai.replies = ['{"audio":{"0":null}}'] * 2
-        with self.assertRaisesRegex(RuntimeError, 'JSON'):
-            await self.s.save('Тест', 'Тема')
-        self.assertEqual(self.o.state, AppState.STOPPED)
-        self.assertFalse(self.s.storage.list_all())
-        draft = json.loads(self.s.storage.draft_path.read_text(encoding='utf-8'))
-        self.assertEqual(draft['raw_entries'], [])
-        s2 = server.Session()
-        result = await s2.save()
+        result = await self.s.save('Тест', 'Тема')
+        await asyncio.gather(*self.s.jobs.values())
+        self.assertEqual(self.o.state, AppState.IDLE)
+        self.assertEqual(server.Session().storage.read(result['id']), result['content'])
         self.assertEqual(result['content'].count('Важное окончание.'), 1)
         self.assertEqual(result['content'].count('Первая часть.'), 1)
 
@@ -134,7 +169,8 @@ class SnapshotSaveTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(entered.wait(), 1)
         result = await asyncio.wait_for(self.s.save('Вектор', 'Тема'), 2)
         await asyncio.gather(task, return_exceptions=True)
-        self.assertEqual(result['content'].count('**Ответ ИИ:**'), 1)
+        await asyncio.gather(*self.s.jobs.values())
+        self.assertEqual(self.s.storage.read(result['id']).count('**Ответ ИИ:**'), 1)
         self.assertEqual(sum(p.startswith('[TASK:answer]') for p in self.s.ai.calls), 1)
 
     async def test_only_ready_cards_no_republication_or_review(self):
@@ -143,9 +179,10 @@ class SnapshotSaveTests(unittest.IsolatedAsyncioTestCase):
         result = await self.s.save('Лекция', 'Тема')
         self.assertEqual(result['content'].count('Матрицы.'), 1)
         self.assertEqual(result['content'].count('Ответ.'), 1)
-        self.assertEqual([p.splitlines()[0] for p in self.s.ai.calls], ['[TASK:variants]'])
+        await asyncio.gather(*self.s.jobs.values())
+        self.assertEqual([p.splitlines()[0] for p in self.s.ai.calls], ['[TASK:compress]'] * 2)
 
-    async def test_compression_failure_no_false_success_resume_after_restart(self):
+    async def test_partial_compression_resume_after_restart(self):
         await self.o.ingest_text('Последний фрагмент.')
         events = []
 
@@ -153,16 +190,15 @@ class SnapshotSaveTests(unittest.IsolatedAsyncioTestCase):
             events.append(msg['type'])
 
         self.s.broadcast = record
-        self.s.ai.replies = ['{"audio":{"0":"Обработанный фрагмент."}}',
-                             '{"short":"Сжатый текст."}', LLMError('сбой сжатия')]
-        with self.assertRaisesRegex(RuntimeError, 'сбой сжатия'):
-            await self.s.save('Лекция', 'Тема')
-        self.assertNotIn('saved', events)
-        self.assertFalse(self.s.storage.list_all())
-        self.assertEqual(self.o.state, AppState.STOPPED)
+        self.s.ai.replies = ['Обработанный фрагмент.', 'Сжатый текст.', LLMError('сбой сжатия')]
+        result = await self.s.save('Лекция', 'Тема')
+        self.assertIn('saved', events)
+        await asyncio.gather(*self.s.jobs.values())
+        self.assertEqual(self.s.storage.metadata(result['id'])['status'], 'partial')
+        self.assertEqual(self.o.state, AppState.IDLE)
         s2 = server.Session()
         s2.ai.replies = ['Тезис.']
-        result = await s2.save()
+        await server.NoteBuilder(s2.ai, s2.storage, s2.notice).variants(result['id'])
         self.assertEqual(len(s2.ai.calls), 1)
         self.assertEqual(payload(s2.ai.calls[0])['ratio'], '10%')
         self.assertIn('Сжатый текст.', s2.storage.read(result['id'], 'short'))
@@ -180,24 +216,21 @@ class SnapshotSaveTests(unittest.IsolatedAsyncioTestCase):
             return original(path, text)
 
         with patch.object(conspect_storage, 'atomic_write', fail):
-            with self.assertRaisesRegex(RuntimeError, 'disk'):
-                await self.s.save()
-        self.assertTrue(self.s.storage.draft_path.is_file())
-        self.assertFalse(self.s.storage.list_all())
+            result = await self.s.save()
+            await asyncio.gather(*self.s.jobs.values())
         s2 = server.Session()
-        result = await s2.save()
-        self.assertFalse(s2.ai.calls)
-        self.assertEqual(result['meta']['status'], 'ready')
-        self.assertEqual(set(result['meta']['available_modes']), {'short','super','full'})
+        self.assertIn('Текст занятия.', s2.storage.read(result['id']))
+        self.assertEqual(s2.storage.metadata(result['id'])['available_modes'], ['full','short'])
+        await server.NoteBuilder(s2.ai, s2.storage, s2.notice).variants(result['id'])
+        self.assertEqual(len(s2.ai.calls), 1)
+        self.assertEqual(s2.storage.metadata(result['id'])['status'], 'ready')
 
-    async def test_all_skipped_can_be_reprocessed_after_restart(self):
+    async def test_skip_response_cannot_erase_speech(self):
         await self.o.ingest_text('Полезная фраза.')
         self.s.ai.replies = ['{"audio":{"0":{"skip":"noise"}}}']
-        with self.assertRaisesRegex(RuntimeError, 'пропустила'):
-            await self.s.save('Лекция', 'Тема')
-        s2 = server.Session()
-        result = await s2.save()
-        self.assertIn('Полезная фраза.', result['content'])
+        result = await self.s.save('Лекция', 'Тема')
+        await asyncio.gather(*self.s.jobs.values())
+        self.assertIn('Полезная фраза.', server.Session().storage.read(result['id']))
 
     async def test_failed_edit_does_not_block_next_group_or_reorder_notes(self):
         o = self.o
@@ -214,7 +247,7 @@ class SnapshotSaveTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(saved.index('Начало.'), saved.index('Пометка'))
         self.assertLess(saved.index('Пометка'), saved.index('Конец.'))
 
-    async def test_error_events_are_ordered_and_retry_returns_idle(self):
+    async def test_auth_failure_does_not_interrupt_save(self):
         states = []
         async def watch(message):
             if message['type'] == 'state':
@@ -222,13 +255,10 @@ class SnapshotSaveTests(unittest.IsolatedAsyncioTestCase):
         self.s.broadcast = watch
         self.s.ai.replies = [LLMError('HTTP 401')]
         await self.o.ingest_text('Последний фрагмент.')
-        with self.assertRaisesRegex(RuntimeError, '401'):
-            await self.s.save()
-        await asyncio.sleep(0)
-        self.assertEqual(states, ['SAVING', 'STOPPED'])
-        await self.s.save()
-        await asyncio.sleep(0)
-        self.assertEqual(states, ['SAVING', 'STOPPED', 'SAVING', 'IDLE'])
+        result = await self.s.save()
+        await asyncio.gather(*self.s.jobs.values())
+        self.assertEqual(states, ['SAVING', 'IDLE'])
+        self.assertIn('Последний фрагмент.', self.s.storage.read(result['id']))
 
     async def test_old_draft_recovers_without_second_review(self):
         await self.o.ingest_text('Первая часть.')

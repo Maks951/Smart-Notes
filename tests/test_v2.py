@@ -143,7 +143,7 @@ class BundleTests(unittest.IsolatedAsyncioTestCase):
             for mode in ('full','short','super'):self.assertIn('Закон Ома',self.s.read(name,mode))
         await self.builder.variants(name)
         self.assertEqual(len(self.ai.calls),before)
-        self.assertEqual({p.name for p in self.s.bundle(name).iterdir()}, {'metadata.md','full.md','short.md','super.md'})
+        self.assertEqual({p.name for p in self.s.bundle(name).iterdir()}, {'metadata.md','full.md','short.md','super.md','original.md'})
         restarted=ConspectStorage(self.tmp.name)
         self.assertEqual(restarted.list_all()[0]['topic'],'Физика')
     async def test_slide_only_note_uses_descriptions_for_auto_title(self):

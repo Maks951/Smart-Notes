@@ -92,6 +92,12 @@ async function refresh(){
 function variantStatus(meta){
   const available=meta.available_modes||['full'];
   [...$('view-mode').options].forEach(o=>{o.disabled=!available.includes(o.value);});
+  if(meta.busy){
+    $('build-variants').hidden=true;
+    $('variant-status').hidden=false;
+    $('variant-status').textContent='Полный конспект сохранён. Идёт фоновая обработка · '+available.length+'/3 вариантов готовы.';
+    return;
+  }
   const missing=available.length<3;
   $('build-variants').hidden=!missing;$('build-variants').disabled=localBusy;
   $('variant-status').hidden=!missing && !String(meta.review||'').startsWith('failed') && meta.status!=='processing';
@@ -191,9 +197,13 @@ function connect(){
         if(currentState==='SAVING')$('save-progress').textContent=m.message;else toast(m.message);
       }
       if(m.type==='error'){submittedManual=null;toast(m.message);$('consent-accept').disabled=false;$('save-confirm').disabled=false;}
+      if(m.type==='note_changed'){
+        await refresh();
+        if(activeNote?.id===m.id && currentState==='IDLE')await readNote();
+      }
       if(m.type==='saved'){
         $('save-modal').close();$('save-confirm').disabled=false;captureEnabled=false;captureEpoch++;
-        toast('Сохранены три варианта конспекта «'+m.title+'»');await refresh();
+        toast('Полный конспект «'+m.title+'» сохранён. Обработка продолжается в фоне.');await refresh();
       }
     }catch(e){toast(e.message);}
   };

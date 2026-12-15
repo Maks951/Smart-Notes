@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import queue
 import threading
+import time
 from typing import TYPE_CHECKING, Callable, Optional
 
 import numpy as np
@@ -54,6 +55,8 @@ class STTEngine:
         # Keep the same array by reference until its text is handed off.
         self._handoff = threading.Lock()
         self._unconfirmed = {}
+        self.capture_times = {}
+        self.current_start = None
         self._pending_samples = 0
         self._backlogged = False
         self._frozen = False
@@ -92,6 +95,7 @@ class STTEngine:
                     return
                 self._sequence += 1
                 self._unconfirmed[self._sequence] = np.array(chunk, copy=True, order="C")
+                self.capture_times[self._sequence] = time.perf_counter() - chunk.size / self.sample_rate
                 self._pending_samples += chunk.size
                 if not self._backlogged and self._pending_samples >= 30 * self.sample_rate:
                     self._backlogged = True
@@ -152,14 +156,22 @@ class STTEngine:
                             self._finished_buffer = (ids, text)
                         return
                     if text:
+                        self.current_start = self.capture_times[ids[0]]
                         self.on_text(text)
                     for key in ids:
+                        self.capture_times.pop(key, None)
                         self._pending_samples -= self._unconfirmed.pop(key).size
                     if self._pending_samples < 10 * self.sample_rate:
                         self._backlogged = False
             except Exception as exc:
                 self.last_error = exc
                 log.exception("Transcription failed; audio retained for save")
+
+    def checkpoint(self, drain):
+        # A chunk belongs either to the inbox or to this snapshot, never both.
+        with self._handoff:
+            drain()
+            return [(self.capture_times[k], v) for k, v in self._unconfirmed.items()]
 
     def freeze_audio(self):
         """Close the text handoff and atomically detach all unacknowledged chunks."""

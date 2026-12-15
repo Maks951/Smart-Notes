@@ -76,6 +76,8 @@ class ConspectStorage:
             staged = Path(temp) / 'note'
             staged.mkdir()
             atomic_write(staged / 'full.md', full)
+            if variants is None:
+                atomic_write(staged / 'original.md', full)
             for mode, text in (variants or {}).items():
                 atomic_write(staged / (mode + '.md'), text)
             atomic_write(staged / 'metadata.md', self._meta_text(meta))

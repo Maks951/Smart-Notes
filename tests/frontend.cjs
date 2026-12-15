@@ -25,7 +25,7 @@ w.fetch=async(url,options)=>{
  }
  else if(url==='/api/conspects')data=stored;
  else if(options.method==='DELETE')stored=stored.filter(note=>url!=='/api/conspects/'+note.id);
- else if(url.startsWith('/api/conspects/'))data={content:'# Сохранённый конспект\n\n**Определение.**',meta:{id:'a'.repeat(32),title:'Матрицы',topic:'Алгебра',available_modes:['full','short','super']}};
+ else if(url.startsWith('/api/conspects/'))data={content:'# Сохранённый конспект\n\n**Определение.**',meta:stored[0]};
  return {ok:true,json:async()=>data};
 };
 for(const file of ['vendor/marked.umd.js','vendor/purify.min.js','vendor/katex.min.js','markdown.js','app.js'])w.eval(fs.readFileSync(path.join(root,file),'utf8'));
@@ -59,13 +59,18 @@ for(const file of ['vendor/marked.umd.js','vendor/purify.min.js','vendor/katex.m
  Object.defineProperties($('live-note'),{scrollHeight:{value:2000,configurable:true},clientHeight:{value:200,configurable:true}});$('live-note').scrollTop=100;
  await ws.emit({type:'note_update',blocks:[{text:'Новая реплика',source:'audio',at:5}],draft:[]});
  assert.equal($('live-note').scrollTop,100);assert(!$('jump-latest').hidden);
- stored=[{id:'a'.repeat(32),title:'Матрицы',topic:'Алгебра',date:'2026-11-10',available_modes:['full','short','super']}];
+ stored=[{id:'a'.repeat(32),title:'Матрицы',topic:'Алгебра',date:'2026-11-10',available_modes:['full'],busy:true}];
  await ws.emit({type:'saved',title:'Матрицы'});await ws.emit({type:'state',state:'IDLE'});
  assert.equal(w.document.querySelector('.note-item').disabled,false);
  assert(w.document.querySelector('.topic-group summary').textContent.includes('Алгебра'));
  const style=w.getComputedStyle(w.document.querySelector('.note-item'));
  assert.equal(style.backgroundColor,'rgba(0, 0, 0, 0)');
  await w.document.querySelector('.note-item').onclick();assert($('view-screen').classList.contains('active'));
+ assert($('variant-status').textContent.includes('1/3'));
+ assert($('build-variants').hidden);
+ stored[0].busy=false;stored[0].available_modes=['full','short','super'];
+ await ws.emit({type:'note_changed',id:stored[0].id});
+ assert($('variant-status').hidden);
  $('view-mode').value='short';await $('view-mode').onchange();
  assert(requests.some(([p])=>p.includes('?mode=short')));
  assert(!requests.some(([p])=>p.includes('/variants')));

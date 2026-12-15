@@ -47,7 +47,7 @@ class FeedbackTests(unittest.IsolatedAsyncioTestCase):
     async def test_direct_save_of_raw_sample_with_dangling_phrase(self):
         await self.o.ingest_text('При нагревании металл расширяется. И вот если мы…')
         result = await self.s.save('Физика', 'Теплота')
-        self.assertEqual(result['content'].strip(), '# Физика\n\nПри нагревании металл расширяется.')
+        self.assertEqual(result['content'].strip(), '# Физика\n\nПри нагревании металл расширяется. И вот если мы…')
         self.assertFalse(any(p.startswith('[TASK:normalise]') for p in self.s.ai.calls))
 
     async def test_context_before_queue_and_only_ready_cards(self):
@@ -134,11 +134,9 @@ class FeedbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len([p for p in s.ai.calls if p.startswith('[TASK:edit]')]), 2)
         self.assertFalse(o.blocks)
         s.ai.replies = ['{"audio":{"0":" "}}'] * 2
-        with self.assertRaises(RuntimeError):
-            await s.save()
-        self.assertTrue(s.storage.draft_path.exists())
-        self.assertEqual([e['text'] for e in json.loads(s.storage.draft_path.read_text())['pending']], lines)
         saved = await s.save('Математика', 'Тема')
+        await asyncio.gather(*s.jobs.values())
+        self.assertFalse(s.storage.draft_path.exists())
         for line in lines:
             self.assertEqual(saved['content'].count(line), 1)
             self.assertLess(saved['content'].index(line), saved['content'].index('Что такое вектор?'))
@@ -231,11 +229,10 @@ class FeedbackTests(unittest.IsolatedAsyncioTestCase):
                                                               [{'id': 1, 'summary': first['summary']}]])
         await self.o.ingest_text('Исходная речь.')
         s.ai.replies = ['invalid final'] * 2
-        with self.assertRaises(RuntimeError):
-            await s.save()
-        self.assertFalse(s.slide_summaries)
-        self.assertNotIn('PRIVATE', s.storage.draft_path.read_text())
         saved = await s.save()
+        await asyncio.gather(*s.jobs.values())
+        self.assertFalse(s.slide_summaries)
+        self.assertFalse(s.storage.draft_path.exists())
         for file in s.storage.bundle(saved['id']).iterdir():
             self.assertNotIn('PRIVATE', file.read_text())
         await s.start(audio=False, screen=True)
@@ -280,17 +277,17 @@ class FeedbackTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result['content'].count(f'Фрагмент {i}.'), 1)
         self.assertEqual(result['content'].count('Текст занятия.'), 520 * len(entries))
         self.assertEqual(result['content'].count(manual.strip()), 1)
-        calls = [payload(p) for p in s.ai.calls if p.startswith('[TASK:final]')]
+        await asyncio.gather(*s.jobs.values())
+        calls = [payload(p)['source'] for p in s.ai.calls if p.startswith('[TASK:edit]')]
         self.assertGreater(len(calls), 1)
-        self.assertEqual(''.join(e['text'] for call in calls for e in call['unformatted']),
-                         ''.join(line.strip() for line in entries))
+        self.assertEqual(''.join(calls), ' '.join(line.strip() for line in entries))
 
-    async def test_all_null_audio_result_retains_recoverable_draft(self):
+    async def test_invalid_edit_keeps_local_text(self):
         await self.o.ingest_text('Полезная фраза.')
         self.s.ai.replies = ['{"audio":{"0":null}}'] * 2
-        with self.assertRaisesRegex(RuntimeError, 'Черновик сохранён'):
-            await self.s.save()
-        self.assertIn('Полезная фраза.', self.s.storage.draft_path.read_text(encoding='utf-8'))
+        result = await self.s.save()
+        await asyncio.gather(*self.s.jobs.values())
+        self.assertIn('Полезная фраза.', self.s.storage.read(result['id']))
 
     async def _hold_work(self, tags):
         """Simulate a provider returning successfully *after* observing cancellation."""
@@ -349,10 +346,7 @@ class FeedbackTests(unittest.IsolatedAsyncioTestCase):
         try:
             result = await asyncio.wait_for(s.save('Занятие', 'Тема'), 1)
             self.assertTrue(all(not task.done() for task in workers))
-            prompt, = [payload(p) for p in s.ai.calls if p.startswith('[TASK:final]')]
-            self.assertEqual(prompt['context'], committed)
-            self.assertEqual([e['text'] for e in prompt['unformatted']],
-                             [editing, pending, 'Четвёртая реплика.'])
+            self.assertFalse(any(p.startswith('[TASK:final]') for p in s.ai.calls))
             for marker in (committed, editing, pending, 'Ручная пометка', 'Четвёртая реплика.'):
                 self.assertEqual(result['content'].count(marker), 1)
             await s.start(audio=False)
