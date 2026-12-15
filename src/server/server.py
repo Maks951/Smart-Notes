@@ -135,10 +135,10 @@ class Session:
         self.draft_id = None
 
     def recording(self):
-        return self.accepting and time.monotonic() < self.deadline
+        return self.accepting and time.perf_counter() < self.deadline
 
     async def _finish_at_deadline(self):
-        await asyncio.sleep(max(0, self.deadline - time.monotonic()))
+        await asyncio.sleep(max(0, self.deadline - time.perf_counter()))
         async with self.lock:
             if self.accepting:
                 try:
@@ -211,7 +211,7 @@ class Session:
                                      model_size=os.getenv('WHISPER_MODEL','small'))
                 stt, cutoff = self.stt, self.deadline
                 def feed_audio(chunk):
-                    if time.monotonic() < cutoff:
+                    if time.perf_counter() < cutoff:
                         stt.feed_audio(chunk)
                 self.audio = SystemAudioCapture(on_audio=feed_audio)
                 await self.notice('Подготовка распознавания звука… При первом запуске загружается модель.')

@@ -62,7 +62,7 @@ class LectureSnapshot(BaseModel):
                    slides=[s for s in o.slides if s['status'] == 'ready'],
                    pairs=o.qa_pairs, unanswered=list(o.unanswered.values()),
                    candidates=o.candidates, recent=o._recent,
-                   media_pending=media_pending, cutoff=time.monotonic() - o.started_at).model_copy(deep=True)
+                   media_pending=media_pending, cutoff=time.perf_counter() - o.started_at).model_copy(deep=True)
 
     def inputs(self):
         items = [dict(b, normalized=True) for b in self.blocks]
