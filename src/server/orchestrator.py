@@ -191,7 +191,8 @@ class Orchestrator:
     def start(self):
         if self.state != AppState.IDLE: raise RuntimeError('Сначала завершите текущую лекцию')
         self._accepting_input = True
-        self.started_at = time.monotonic()
+        # Use the high-resolution monotonic clock to order nearby entries on Windows.
+        self.started_at = time.perf_counter()
         # A cancelled provider coroutine may still own an old lock.
         self._normalise_lock = asyncio.Lock()
         self._format_lock = asyncio.Lock()
@@ -224,7 +225,7 @@ class Orchestrator:
         if not self._accepting_input: raise RuntimeError('Сессия сейчас не принимает текст')
         text = text.strip()
         if not text: return
-        entry = {'text': text, 'source': source, 'at': time.monotonic() - self.started_at}
+        entry = {'text': text, 'source': source, 'at': time.perf_counter() - self.started_at}
         if source == 'audio':
             self._sequence += 1
             self._raw[self._sequence] = text

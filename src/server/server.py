@@ -135,10 +135,10 @@ class Session:
         self.draft_id = None
 
     def recording(self):
-        return self.accepting and time.monotonic() < self.deadline
+        return self.accepting and time.perf_counter() < self.deadline
 
     async def _finish_at_deadline(self):
-        await asyncio.sleep(max(0, self.deadline - time.monotonic()))
+        await asyncio.sleep(max(0, self.deadline - time.perf_counter()))
         async with self.lock:
             if self.accepting:
                 try:
@@ -211,7 +211,7 @@ class Session:
                                      model_size=os.getenv('WHISPER_MODEL','small'))
                 stt, cutoff = self.stt, self.deadline
                 def feed_audio(chunk):
-                    if time.monotonic() < cutoff:
+                    if time.perf_counter() < cutoff:
                         stt.feed_audio(chunk)
                 self.audio = SystemAudioCapture(on_audio=feed_audio)
                 await self.notice('Подготовка распознавания звука… При первом запуске загружается модель.')
@@ -368,16 +368,26 @@ class Session:
             await self.notice('После перезапуска доступен текст. Необработанные звук и кадр хранились только в памяти.')
             snap.media_pending = False
         if self.saved_audio:
-            await self.notice('Распознаём оставшийся звук…')
             engine, pending = self.saved_audio
+            total = remaining = sum(chunk.size for chunk in pending.values())
+
+            async def progress():
+                percent = 100 if not remaining else (total - remaining) * 100 // total
+                seconds = (remaining + engine.sample_rate - 1) // engine.sample_rate
+                await self.notice(f'Распознаём оставшийся звук · {percent}% · осталось {seconds} с аудио')
+
+            await progress()
+            engine = await asyncio.to_thread(engine.save_decoder)
+            self.saved_audio = engine, pending
             for ids, buffer in engine._buffers(list(pending.items())):
-                text = await asyncio.to_thread(engine.transcribe_buffer, buffer)
+                text = await asyncio.to_thread(engine.decode_pending, ids, buffer)
                 if text.strip():
                     snap.pending.append(dict(text=text.strip(), source='audio',
                                              at=snap.cutoff))
                 for key in ids:
-                    pending.pop(key)
+                    remaining -= pending.pop(key).size
                 self.write_draft()
+                await progress()
             self.saved_audio = None
             snap.media_pending = bool(self.saved_frame)
             self.write_draft()
