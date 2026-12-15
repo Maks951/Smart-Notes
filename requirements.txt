@@ -1,1 +1,5 @@
-здесь будет полный список подключаемых библиотек)
+fastapi==0.121.1
+uvicorn==0.38.0
+httpx[socks]==0.28.1
+python-dotenv==1.2.1
+websockets==15.0.1
