@@ -1,6 +1,6 @@
 # Smart Notes
 
-Запись лекций, обработка слайдов и сохранение конспектов в Markdown. Список изменений этой сборки находится в `docs/CHANGES_V3.md`.
+Запись лекций, обработка слайдов и сохранение конспектов в Markdown. [Запуск](docs/SETUP.md) · [Архитектура](docs/ARCHITECTURE.md) · [Отчёт](docs/REPORT.md) · [Метрики и исходные данные](docs/METRICS.md) · [Проверки](docs/VALIDATION.md)
 
 ## Быстрый запуск на Windows
 
@@ -13,7 +13,7 @@ py -3.12 -m venv .venv
 npm.cmd ci --prefix src/static --include=dev
 ```
 
-Если переносите существующую рабочую конфигурацию, скопируйте свой `.env` из старой сборки в эту папку.
+После переноса своего `.env` из старой сборки проверьте `NORMALISE_INTERVAL=8` и `FORMAT_INTERVAL=25`. Локальные переменные могут переопределять значения из репозитория. После перезапуска проверьте `normalise_interval` и `format_interval` в [ответе сервера](http://127.0.0.1:8000/health).
 **Не заменяйте рабочий `.env` пустым примером.** Для новой установки:
 
 ```powershell
@@ -118,17 +118,17 @@ MOCK явно помечен в интерфейсе. Он проверяет о
 После установки `requirements-capture.txt` и npm-зависимостей:
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest discover -v
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
 node tests/frontend.cjs
 ```
 
-С запущенным backend в mock/text и без активной лекции:
+Для проверки обмена данными запустите сервер в режиме mock/text с отдельной тестовой папкой. Без активной лекции выполните
 
 ```powershell
 .\.venv\Scripts\python.exe scripts/smoke.py
 ```
 
-Smoke создаёт один тестовый конспект. Полный протокол: `docs/VALIDATION.md`.
+Smoke создаёт один тестовый конспект и ждёт завершения фоновой обработки. Для настроенного GigaChat нужен явный флаг `--gigachat`, запросы сжатия расходуют квоту. См. [условия проверки](docs/VALIDATION.md) и [метрики](docs/METRICS.md).
 
 ## Перенос в существующий git-клон
 

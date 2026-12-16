@@ -1,154 +1,320 @@
-# Smart Notes. Проверка сохранения конспекта
+# Smart Notes. Метрики и воспроизведение
 
-Дополнение к слайдам 9 и 10 КП3. Содержит код и журнал 60 измерений. Проверяли [версию 5b4febb](https://github.com/Maks951/Smart-Notes/commit/5b4febb3223ada370f0d9901165a216d1050198e) на Linux x86_64 с Python 3.12.16 в режиме mock/text. В исходный код ничего добавлять не нужно.
+Проверка 16 декабря 2026 года на [main, 53643cd](https://github.com/Maks951/Smart-Notes/commit/53643cd3e0e6ae169d1331ceb3027b787b2f1722). [Отчёт](REPORT.md) · [Проверки сборки](VALIDATION.md) · [Настройка](SETUP.md)
 
-## Что показывают результаты
+## Когда обновляется конспект
 
-Студент может нажать «Сохранить», когда в очереди остались реплики. Мы проверили, сколько занимает серверная операция сохранения и остаются ли все метки на своих местах при увеличении длины входа.
+| Действие | Настройка по умолчанию | Наблюдение с начала записи |
+|---|---:|---:|
+| Разбор очереди, нормализация речи | `NORMALISE_INTERVAL=8` с | Первый блок ручной заметки через 8,012 с |
+| Оформление новых блоков | `FORMAT_INTERVAL=25` с | Первая оформленная часть через 25,002 с |
+| Запись черновика | 15 с в `Session._autosave` | Проверено по коду, время записи не измерялось |
 
-| Реплики | Вопросы | Заметки | Успешные записи | Медиана | p95 |
+В одном запуске [оркестратора](../src/server/orchestrator.py) сразу после старта передали одну личную заметку. Обработчик `on_note_update` отметил появление блока и готовой части по монотонным часам. Оба отсчёта идут от старта. Ручная заметка проходит таймеры без обращения к модели. При четырёх входах очередь может разбудить нормализацию раньше. Обработка и сеть могут увеличить фактическую задержку. Этот опыт проверяет работу таймеров, по нему нельзя судить о скорости GigaChat.
+
+[Пример конфигурации](../.env.example) задаёт значения для новой установки. Приоритет имеют переменные процесса, затем локальный `.env`, затем значения в коде. Чтобы проверить настройки работающего сервера, выполните в PowerShell
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8000/health |
+  Select-Object provider, configured, normalise_interval, format_interval
+```
+
+## Сохранился ли весь текст
+
+В каждом опыте из снимка лекции получаем первую локальную версию, записываем её во временную библиотеку и читаем обратно. Все 60 записей прошли проверку. [Журнал 60 измерений](metrics/local.csv) · [Вывод контрольного запуска](metrics/run.txt)
+
+| Утверждения | Вопросы в тексте | Ручные заметки | Успех | Медиана, мс | p95, мс |
 |---:|---:|---:|---:|---:|---:|
-| 15 | 5 | 3 | 20 из 20 | 4,9 мс | 6,1 мс |
-| 30 | 10 | 6 | 20 из 20 | 7,3 мс | 8,8 мс |
-| 90 | 30 | 18 | 20 из 20 | 22,3 мс | 27,1 мс |
+| 15 | 5 | 3 | 20/20 | 0,560 | 0,826 |
+| 30 | 10 | 6 | 20/20 | 0,562 | 0,680 |
+| 90 | 30 | 18 | 20/20 | 0,663 | 1,020 |
 
-Один прогрев исключён. Затем последовательно запустили 60 новых сессий в перемешанном порядке. Подавали синтетические фразы о стеке без пауз. После каждой третьей реплики добавляли вопрос, после каждой пятой — заметку. Сразу после ввода вызвали `Session.save`. Таймер окружает только этот вызов. Чтение файлов и сверка меток происходят позже.
+- Вход — синтетические предложения о стеке с уникальными метками. После каждого третьего утверждения идёт вопрос, после каждого пятого — личная заметка. Поле `audio` обозначает текст после распознавания. Звук и ответы ИИ в этом опыте отсутствуют.
+- Таймер `perf_counter_ns` охватывает [local_note](../src/server/local_save.py), [ConspectStorage.create и read](../src/server/conspect_storage.py). Подготовка снимка и контроль результата вынесены за границы таймера. Сюда не входят остальные этапы `Session.save`, отрисовка, сетевые запросы и фоновое сжатие.
+- Успех требует совпадения исходной сборки с `full.md` и `original.md`, присутствия всех фраз и точного совпадения общей последовательности меток, без повторов и перестановок между разными типами. Сразу после публикации доступны только `full` и состояние `processing`. В CSV `items` — сумма трёх типов, `ok` — результат всех проверок.
+- Один прогрев исключён. Порядок перемешан с seed 42. Каждая группа содержит 20 измерений. Медиана — среднее 10-го и 11-го значений по возрастанию. p95 — 19-е значение, ранг `ceil(0,95 × n)`. В таблице значения округлены до 0,001 мс. Различия зависят от файловой системы, кэша и нагрузки. Замеры выполнены во временной папке среды выполнения, без проверки устойчивости к сбою питания.
 
-Для каждой длины отсортировали 20 длительностей. Медиана равна среднему 10-го и 11-го значений, p95 равен 19-му значению по методу ближайшего ранга. Для 90 реплик один прогон занял 48,34 мс. Это больше p95. Длительности зависят от компьютера, фоновой нагрузки и файловой системы.
+## Какие ошибки замечает фильтр
 
-Успех означает, что каждая метка встретилась ровно один раз в нужной последовательности внутри своей группы в полном конспекте и все три версии читаются и непусты. Порядок между разными группами не проверяли. Программа использовала локальную заглушку, поэтому результаты не характеризуют качество генерации, сокращения, захвата звука или время ожидания пользователя в Electron.
+Проверили [plausible_edit](../src/server/text_processing.py) на десяти парах чисел и шести видах правки каждой фразы. Отклонение правки считается обнаружением ошибки. Эталон определён при генерации входа.
 
-## Цели будущей проверки с GigaChat
+| Правка | Ожидание | Отклонено |
+|---|---|---:|
+| Без изменений | Принять | 0/10 |
+| Заголовок Markdown | Принять | 0/10 |
+| Потеря первого числа | Отклонить | 10/10 |
+| Служебное вступление модели | Отклонить | 10/10 |
+| Неверный вывод при сохранении набора чисел | Отклонить | 0/10 |
+| Добавление вымышленного ограничения размера стека | Отклонить | 0/10 |
 
-Оба порога на слайде 9 предложены для планирования. Реальных измерений GigaChat на лекции пока нет. Пример с 12 фактами и 12 вопросами относится к отдельному опыту `measure.py` из SETUPMETRICS.md.
+Правильно отклонены 20 правок (TP), пропущены 20 ошибок (FN), приняты 20 допустимых правок (TN), ложных отклонений нет (FP). Полнота обнаружения равна `TP / (TP + FN) = 20/40 = 50%`. Точность срабатывания равна `TP / (TP + FP) = 20/20 = 100%`. Это 6 шаблонов с разными числами. Переносить проценты на произвольные лекции нельзя.
 
-1. **Средняя задержка до 5 секунд.** Возьмите запись одной лекции с 20 размеченными вопросами. Для каждого показанного ответа вычтите время конца вопроса из времени первого читаемого кадра с ответом. Разделите сумму на число ответов, укажите количество пропусков. Если ответов нет, среднее не определено. Порог отражает пожелание успеть увидеть подсказку до перехода к следующей мысли.
-2. **Хотя бы 18 верных ответов из 20.** До запуска подготовьте эталонные ответы с подтверждающими фрагментами лекции. Засчитывайте только ответ, который передаёт все обязательные факты без противоречий. Пропуски и отказы считайте ошибками. Два допустимых промаха на 20 вопросов дают целевую долю 90%. Это предварительный критерий, который стоит обсудить со студентами.
+Например, для стека с последовательностью 2, 17 правильный первый извлечённый элемент — 17. При замене вывода на 2 оба числа всё ещё есть в тексте. Фильтр пропускает подмену. Здесь проверена только локальная функция. В [фоновой обработке](../src/server/local_save.py) дополнительно сравниваются количества вхождений чисел. Достоверность готового конспекта требует отдельной сверки по источнику.
 
-## Как повторить локальный опыт
+## Как повторить локально
 
-Установите зависимости по SETUP.md. Сохраните Python-блок ниже в отдельную пустую папку под именем `perf.py`. В PowerShell из корня проекта выполните команды, заменив путь к папке. Скрипт запишет `results.csv` в папку запуска. Для каждого прогона используйте новую папку или сохраните предыдущий CSV.
+Контрольная среда — Linux x86-64, Python 3.12.16, FastAPI 0.141.1, Pydantic 2.13.4, httpx 0.28.1, Uvicorn 0.52.1, websockets 16.0. Для проверки таймеров отключены переменные прокси в отдельном процессе. Сетевых обращений при локальной проверке нет. Версии FastAPI, Uvicorn и websockets в среде отличались от зафиксированных в requirements.txt. Для установки проекта используйте зависимости репозитория. Длительности при повторении будут отличаться. Ключ для локальной части не нужен.
+
+После установки `requirements.txt` из корня проекта выполните блок в PowerShell. Он извлекает два сценария во временную папку, запускает только локальный и выводит путь к результатам. В `.env` оставьте `LLM_PROVIDER=gigachat` и штатные интервалы. Код приложения и библиотека пользователя не изменяются.
 
 ```powershell
 $py = (Resolve-Path .\.venv\Scripts\python.exe).Path
+$dir = Join-Path $env:TEMP ("SmartNotes-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $dir | Out-Null
+$doc = Get-Content .\docs\METRICS.md -Raw -Encoding UTF8
+$blocks = [regex]::Matches($doc, '(?ms)^```python\r?\n# (audit|live)\.py\r?\n(.*?)^```\s*$')
+if ($blocks.Count -ne 2) { throw "Не найдены оба сценария" }
+foreach ($block in $blocks) {
+    $file = Join-Path $dir ($block.Groups[1].Value + ".py")
+    [IO.File]::WriteAllText($file, $block.Groups[2].Value, [Text.UTF8Encoding]::new($false))
+}
 $env:PYTHONPATH = (Get-Location).Path
 $env:PYTHONUTF8 = '1'
-Set-Location 'C:\SmartNotes-test'
-$env:NOTES_DIR = Join-Path (Get-Location) 'notes'
-& $py .\perf.py
+Write-Output $dir
+Push-Location $dir
+try { & $py audit.py } finally { Pop-Location }
 ```
+
+<details>
+<summary>Код локального измерения и проверки таймеров</summary>
 
 ```python
-import os, asyncio, csv, re, tempfile, time, math, statistics, random
+# audit.py
+import asyncio, csv, math, os, random, re, statistics, tempfile, time, uuid
+from collections import Counter
 from pathlib import Path
-os.environ.update(LLM_PROVIDER='mock', CAPTURE_MODE='text', CAPTURE_SCREEN='false')
-from src.server.server import Session
-from src.server.conspect_storage import ConspectStorage
+from time import perf_counter_ns
 
-async def run(root, i, n):
-    s = Session()
-    s.storage = ConspectStorage(str(Path(root)/str(i)))
+def local(root):
+    from src.server.conspect_storage import ConspectStorage
+    from src.server.lecture_snapshot import LectureSnapshot
+    from src.server.local_save import local_note
+    from src.server.text_processing import plausible_edit
+
+    db = ConspectStorage(root)
+    sizes = [15, 30, 90] * 20
+    random.Random(42).shuffle(sizes)
+    rows = []
+    for trial, n in enumerate([30] + sizes):
+        items = []
+        for j in range(1, n + 1):
+            t = f'R{j:03} В стек положили число {j}.'
+            items.append((t, 'audio'))
+            if j % 3 == 0:
+                items.append((f'Q{j:03} Какое число на вершине стека?', 'audio'))
+            if j % 5 == 0:
+                items.append((f'M{j:03} Проверить пример {j}.', 'manual'))
+        snap = LectureSnapshot(version=2, id=uuid.uuid4().hex, title='Стек',
+            topic='Алгоритмы', raw_entries=[], blocks=[], parts=[], slides=[],
+            pending=[dict(text=t, source=k, at=float(i))
+                     for i, (t, k) in enumerate(items)], tail='', tail_at=0, pairs=[])
+        start = perf_counter_ns()
+        original = local_note(snap)
+        db.create(**original, name=snap.id)
+        full = db.read(snap.id)
+        elapsed = (perf_counter_ns() - start) / 1e6
+        copy = (db.bundle(snap.id) / 'original.md').read_text(encoding='utf-8')
+        meta = db.metadata(snap.id)
+        markers = re.findall(r'\b[RQM]\d{3}\b', full)
+        ok = (full == copy == original['full'] and meta['status'] == 'processing'
+              and meta['available_modes'] == ['full']
+              and markers == [t[:4] for t, _ in items]
+              and all(t in full for t, _ in items))
+        if trial:
+            rows.append((trial, n, len(items), round(elapsed, 6), int(ok)))
+    with open('local.csv', 'w', newline='', encoding='utf-8') as f:
+        writer = csv.writer(f)
+        writer.writerow(['trial', 'statements', 'items', 'ms', 'ok'])
+        writer.writerows(rows)
+    for n in sorted(set(sizes)):
+        group = [r for r in rows if r[1] == n]
+        x = sorted(r[3] for r in group)
+        print(n, 'OK', sum(r[4] for r in group), 'median', statistics.median(x),
+              'p95', x[math.ceil(.95 * len(x)) - 1])
+    counts = Counter()
+    for n in range(2, 12):
+        a, b = str(n), str(n + 15)
+        s = f'В стек положили {a}, затем {b}. Первым извлекли {b}.'
+        cases = [('исходник', s, False), ('разметка', '**Стек**. ' + s, False),
+                 ('пропуск', s.replace(a + ',', 'элемент,'), True),
+                 ('вставка', 'Вот конспект: ' + s, True),
+                 ('подмена', s[:-len(b)-1] + a + '.', True),
+                 ('выдумка', s + ' Стек всегда вмещает 99 элементов.', True)]
+        for kind, text, bad in cases:
+            flag = not plausible_edit(s, text)
+            counts[kind] += int(flag)
+            counts['TP' if bad and flag else 'FN' if bad else
+                   'FP' if flag else 'TN'] += 1
+    print(dict(counts))
+    if not all(r[4] for r in rows):
+        raise SystemExit('Несовпадение при чтении, см. local.csv')
+
+async def timers():
+    from src.server.server import Session
+    session = Session()
+    orch = session.orch
+    done = asyncio.Event()
+    first = {}
+    def observe(_):
+        elapsed = time.perf_counter() - orch.started_at
+        if orch.blocks:
+            first.setdefault('block_s', elapsed)
+        if orch.parts:
+            first.setdefault('part_s', elapsed)
+            done.set()
     try:
-        await s.start(audio=False, screen=False)
-        for j in range(1, n+1):
-            s.orch.receive_text(f'В примере M{j:03} стек содержит {j} элементов.')
-            if j%3 == 0:
-                s.orch.receive_text(f'Что извлечём в примере Q{j:03}?')
-            if j%5 == 0:
-                s.orch.receive_text(f'Повторить P{j:03}.', 'manual')
-        t0 = time.perf_counter_ns()
-        note = await s.save('Стек', 'Алгоритмы')
-        ms = (time.perf_counter_ns()-t0)/1e6
-        full, short, mini = [s.storage.read(note['id'],m) for m in ('full','short','super')]
-        def ok(key, step):
-            pattern = r'\*\*Вопрос:\*\* [^\n]*?(Q\d{3})' if key=='Q' else key+r'\d{3}'
-            return re.findall(pattern, full)==[f'{key}{k:03}' for k in range(step,n+1,step)]
-        return [i,n,n//3,n//5,ms,int(ok('M',1)),int(ok('Q',3)),int(ok('P',5)),int(all((full,short,mini)))]
+        if session.ai.provider != 'gigachat':
+            raise SystemExit('Для проверки выберите LLM_PROVIDER=gigachat')
+        print('settings', orch.normalise_interval, orch.format_interval)
+        orch.on_note_update(observe)
+        orch.start()
+        orch.receive_text('Моя запись о стеке.', 'manual')
+        await asyncio.wait_for(done.wait(), orch.normalise_interval + 2 * orch.format_interval + 5)
+        if 'block_s' not in first:
+            raise RuntimeError('Не зарегистрирован первый блок')
+        print(first)
     finally:
-        await s.ai.close()
+        await orch.cancel()
+        await session.ai.close()
 
-async def main():
-    lengths = [15,30,90]*20
-    random.Random(42).shuffle(lengths)
-    with tempfile.TemporaryDirectory() as root:
-        await run(root,0,30)
-        rows=[await run(root,i,n) for i,n in enumerate(lengths,1)]
-    with open('results.csv','w',encoding='utf-8',newline='') as f:
-        out=csv.writer(f)
-        out.writerow(['id','statements','questions','notes','save_ms','M_ok','Q_ok','P_ok','files_ok'])
-        out.writerows(rows)
-    for n in sorted(set(lengths)):
-        group=[r for r in rows if r[1]==n]
-        times=sorted(r[4] for r in group)
-        print(n,len(group),statistics.median(times),times[math.ceil(.95*len(times))-1],
-              sum(all(r[5:]) for r in group))
-asyncio.run(main())
+with tempfile.TemporaryDirectory() as root:
+    os.environ['NOTES_DIR'] = root
+    local(Path(root))
+    asyncio.run(timers())
 ```
 
-## Журнал исходного прогона
+</details>
 
-В столбцах M_ok, Q_ok, P_ok единица означает, что проверка последовательности реплик, вопросов или заметок прошла. В files_ok единица означает наличие текста во всех трёх версиях. Время указано в миллисекундах.
+## Измерение с GigaChat на одной записи
 
-```csv
-id,statements,questions,notes,save_ms,M_ok,Q_ok,P_ok,files_ok
-1,90,30,18,22.604047,1,1,1,1
-2,90,30,18,22.452067,1,1,1,1
-3,15,5,3,5.215057,1,1,1,1
-4,90,30,18,48.341119,1,1,1,1
-5,30,10,6,8.193449,1,1,1,1
-6,90,30,18,27.057063,1,1,1,1
-7,30,10,6,6.879367,1,1,1,1
-8,30,10,6,7.35853,1,1,1,1
-9,15,5,3,5.571384,1,1,1,1
-10,30,10,6,9.756437,1,1,1,1
-11,15,5,3,5.784044,1,1,1,1
-12,15,5,3,5.517433,1,1,1,1
-13,30,10,6,6.246022,1,1,1,1
-14,15,5,3,4.885959,1,1,1,1
-15,15,5,3,4.974764,1,1,1,1
-16,30,10,6,7.932726,1,1,1,1
-17,15,5,3,4.823886,1,1,1,1
-18,15,5,3,6.106972,1,1,1,1
-19,90,30,18,25.425251,1,1,1,1
-20,30,10,6,7.503258,1,1,1,1
-21,90,30,18,23.320773,1,1,1,1
-22,30,10,6,7.987838,1,1,1,1
-23,90,30,18,21.707544,1,1,1,1
-24,30,10,6,8.75711,1,1,1,1
-25,90,30,18,22.472008,1,1,1,1
-26,15,5,3,4.591014,1,1,1,1
-27,15,5,3,4.804898,1,1,1,1
-28,90,30,18,21.839813,1,1,1,1
-29,30,10,6,7.23962,1,1,1,1
-30,30,10,6,6.904085,1,1,1,1
-31,15,5,3,4.836776,1,1,1,1
-32,30,10,6,6.502267,1,1,1,1
-33,15,5,3,4.543684,1,1,1,1
-34,90,30,18,22.175309,1,1,1,1
-35,15,5,3,4.87888,1,1,1,1
-36,15,5,3,4.58803,1,1,1,1
-37,90,30,18,19.040411,1,1,1,1
-38,15,5,3,4.944088,1,1,1,1
-39,90,30,18,21.614193,1,1,1,1
-40,90,30,18,19.998887,1,1,1,1
-41,30,10,6,7.012658,1,1,1,1
-42,30,10,6,7.532994,1,1,1,1
-43,15,5,3,4.994334,1,1,1,1
-44,90,30,18,23.796535,1,1,1,1
-45,15,5,3,6.627767,1,1,1,1
-46,30,10,6,7.937914,1,1,1,1
-47,90,30,18,20.524189,1,1,1,1
-48,30,10,6,7.06011,1,1,1,1
-49,15,5,3,4.566799,1,1,1,1
-50,30,10,6,6.436959,1,1,1,1
-51,15,5,3,4.008036,1,1,1,1
-52,90,30,18,19.790162,1,1,1,1
-53,90,30,18,23.30844,1,1,1,1
-54,90,30,18,22.549344,1,1,1,1
-55,15,5,3,5.328267,1,1,1,1
-56,90,30,18,20.722148,1,1,1,1
-57,90,30,18,20.633614,1,1,1,1
-58,30,10,6,7.005067,1,1,1,1
-59,30,10,6,7.905915,1,1,1,1
-60,30,10,6,7.207893,1,1,1,1
+**Статус проверки.** Сетевой запуск не проводился. В среде не было ключа. Результатов по задержке модели, содержанию её ответов и WER в этом отчёте нет. Примеры из КП2 и прежние результаты с тестовым провайдером исключены из таблиц.
+
+Для отдельного опыта ниже используются 20 учебных примеров со стеком и очередью. Текст подаётся сразу после запуска сессии, затем сразу вызывается сохранение. Так проверяются отложенные вопросы при завершении записи. Аудио, экран и распознавание не включаются. Реальные запросы к API расходуют квоту. Укажите свой ключ только в локальном `.env` согласно [SETUP.md](SETUP.md). В том же окне PowerShell после локальной части выполните один раз
+
+```powershell
+Push-Location $dir
+try { & $py live.py } finally { Pop-Location }
 ```
+
+Для повторного опыта создайте новую папку первым блоком. При неверном провайдере или отсутствии ключа сценарий завершится до начала записи. Журнал `live.json` содержит задания, статусы и длительности, исходные задания по структурам данных, эталонные числа и найденные ответы. Сценарий сохраняет копии доступных вариантов Markdown в папке опыта.
+
+| Поле | Как интерпретировать |
+|---|---|
+| `save_s` | От вызова `Session.save` до возврата первого результата |
+| `until_job_end_s` | От той же точки до завершения фоновой задачи. Готовность проверяется по `ready`, трём непустым режимам и отсутствию `pending.json` |
+| `mean_answer_s` | Сумма длительностей успешных вызовов `[TASK:answer]`, делённая на `answer_count`. Включает ожидание клиента, сеть и повторы внутри запроса. При нуле ответов значение `null` |
+| `timeouts`, `errors` | Тайм-ауты и прочие ошибки вызовов всех заданий. Детализация в `calls`. Отдельный предел ожидания фоновой задачи — 900 с |
+| `cards` | Число найденных по точному тексту вопроса непустых карточек из 20. Отдельный показатель от правильности ответа |
+
+Состояние `ready` подтверждает наличие вариантов. Оно не подтверждает точность выводов. Если `completed=false`, нет ответов или сценарий завершился ошибкой, сохраните диагностику отдельно и не объединяйте такой запуск с полными.
+
+### Сверка готового результата
+
+1. Откройте `full.md` в просмотрщике Markdown. Для каждой из 20 строк `reference` проверьте, остались ли в основном тексте тип структуры, оба числа и порядок добавления. Засчитывайте строку только при совпадении всех признаков. Полнота фактов равна числу совпавших строк, делённому на 20. Отдельно выпишите добавленные утверждения без опоры на источник.
+2. Проверьте раздел вопросов. Для стека правильный ответ — последнее число, для очереди — первое. Сравните смысл ответа с `expected`. Упоминание правильного числа вместе с неверным выводом не засчитывайте. Пропущенный, противоречивый или пустой ответ получает 0. Итог — число верных из 20. Перепроверьте вручную случаи, где разметка помешала найти карточку.
+3. Для оценки реальной лекции заранее разметьте 20 вопросов и ответы по исходной записи. Цель КП3 — минимум 18 верных из 20 и среднее время до появления читаемой карточки до 5 с. Время измеряют от конца вопроса до появления ответа на экране, отдельно указывают пропуски. Таймер `answer` охватывает лишь часть этого пути. Для WER нужна ручная расшифровка и текст Whisper до правок. WER равен сумме замен, удалений и вставок слов, делённой на число слов в эталоне.
+
+<details>
+<summary>Код отдельного запуска с реальным провайдером</summary>
+
+```python
+# live.py
+import asyncio, json, os, statistics, tempfile, time
+from pathlib import Path
+import httpx
+
+async def run():
+    from src.server.server import Session
+    from src.server.text_processing import model_text
+    if os.getenv('LLM_PROVIDER', 'gigachat') != 'gigachat':
+        raise SystemExit('Для сетевого измерения требуется gigachat')
+    if not os.getenv('GIGACHAT_CREDENTIALS', '').strip():
+        raise SystemExit('Нет ключа GigaChat. Замер не начат.')
+    session = Session()
+    calls = []
+    real = session.ai.chat
+    async def timed(prompt, image=None):
+        stage = prompt.splitlines()[0]
+        status = 'error'
+        t = time.perf_counter()
+        try:
+            value = await real(prompt, image=image)
+            if stage == '[TASK:answer]':
+                model_text(value)
+            status = 'ok'
+            return value
+        except (httpx.TimeoutException, TimeoutError):
+            status = 'timeout'
+            raise
+        except Exception as exc:
+            if isinstance(exc.__cause__, httpx.TimeoutException):
+                status = 'timeout'
+            raise
+        except asyncio.CancelledError:
+            status = 'cancelled'
+            raise
+        finally:
+            calls.append(dict(task=stage, status=status, seconds=time.perf_counter()-t))
+
+    session.ai.chat = timed
+    reference = []
+    for i in range(1, 21):
+        a, b = 100+i, 300+i
+        kind = 'стек' if i % 2 else 'очередь'
+        fact = f'В пустую структуру №{i} ({kind}) добавили сначала {a}, затем {b}.'
+        question = f'Какое число первым извлекут из структуры №{i}?'
+        reference.append(dict(fact=fact, question=question, expected=b if i % 2 else a))
+    result = dict(provider=session.ai.provider, model=session.ai.model, calls=calls,
+                  reference=reference, completed=False)
+    try:
+        await session.start(audio=False, screen=False)
+        for item in reference:
+            session.orch.receive_text(item['fact'] + ' ' + item['question'], 'audio')
+        t = time.perf_counter()
+        note = await session.save('Стек и очередь', 'Алгоритмы')
+        result['save_s'] = time.perf_counter() - t
+        key = note['id']
+        job = session.jobs.get(key)
+        if job is not None:
+            await asyncio.wait_for(job, timeout=900)
+        result['until_job_end_s'] = time.perf_counter() - t
+        meta = session.storage.metadata(key)
+        result['status'] = meta['status']
+        modes = set(meta['available_modes'])
+        for mode in modes:
+            text = session.storage.read(key, mode)
+            Path(mode + '.md').write_text(text, encoding='utf-8')
+            if not text.partition('\n')[2].strip():
+                raise ValueError('Пустой текст ' + mode)
+        full = session.storage.read(key)
+        cards = full.partition('\n## Вопросы и ответы ИИ\n')[2]
+        for item in reference:
+            tag = '**Вопрос:** ' + item['question'] + '\n\n**Ответ ИИ:** '
+            answer = cards.partition(tag)[2].split('\n\n**Вопрос:** ')[0].strip()
+            item['answer'] = answer
+        result['cards'] = sum(bool(i['answer']) for i in reference)
+        result['completed'] = (meta['status'] == 'ready' and modes == {'full','short','super'}
+            and not (session.storage.bundle(key) / 'pending.json').exists()
+            and any(c['task'] == '[TASK:compress]' for c in calls)
+            and all(c['status'] == 'ok' for c in calls))
+    except TimeoutError:
+        result['job_timeout'] = True
+        raise
+    finally:
+        times = [c['seconds'] for c in calls if c['task']=='[TASK:answer]' and c['status']=='ok']
+        result['answer_count'] = len(times)
+        result['mean_answer_s'] = statistics.fmean(times) if times else None
+        result['timeouts'] = sum(c['status']=='timeout' for c in calls)
+        result['errors'] = sum(c['status']=='error' for c in calls)
+        Path('live.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
+        await session.ai.close()
+    if not result['completed'] or not times:
+        raise SystemExit('Неполный прогон. Проверьте live.json и файлы режимов.')
+    print('Карточки', result['cards'], '/ 20. Среднее answer, с', result['mean_answer_s'])
+
+with tempfile.TemporaryDirectory() as root:
+    os.environ['NOTES_DIR'] = root
+    asyncio.run(run())
+```
+
+</details>
